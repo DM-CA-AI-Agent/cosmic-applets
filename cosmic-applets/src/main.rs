@@ -42,7 +42,10 @@ fn main() -> cosmic::iced::Result {
             cosmic_applet_power::run();
             Ok(())
         }
-        "cosmic-applet-status-area" => cosmic_applet_status_area::run(),
+        "cosmic-applet-status-area" => {
+            cosmic_applet_status_area::run();
+            Ok(())
+        }
         "cosmic-applet-tiling" => {
             cosmic_applet_tiling::run();
             Ok(())

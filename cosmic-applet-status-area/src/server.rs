@@ -84,7 +84,7 @@ impl StatusNotifierWatcher {
     async fn status_notifier_host_unregistered(ctxt: &SignalEmitter<'_>) -> Result<()>;
 }
 
-pub async fn create_service(connection: &zbus::Connection) -> zbus::Result<()> {
+pub(crate) async fn create_service(connection: &zbus::Connection) -> zbus::Result<()> {
     connection
         .object_server()
         .at(OBJECT_PATH, StatusNotifierWatcher::default())
