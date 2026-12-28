@@ -1,10 +1,11 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{future::Future, process::Command, sync::LazyLock};
+use std::{future::Future, process::Command};
 
 use cosmic_gpui::applet::{
     Applet, Popup, autosize, launch, launch_activated, menu_button, menu_divider, popup_container,
+    spawn_tokio,
 };
 use cosmic_gpui::{CosmicTheme, icon, lookup_icon, radius, rgba};
 use cosmic_login1_zbus::{
@@ -36,24 +37,13 @@ pub fn run() {
     });
 }
 
-/// Runs a D-Bus call. zbus is built for tokio, which GPUI does not run.
+/// Makes a D-Bus call, and logs it if the system refuses.
 fn system_call(call: impl Future<Output = zbus::Result<()>> + Send + 'static) {
-    static RUNTIME: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-    });
-    match RUNTIME.as_ref() {
-        Ok(runtime) => {
-            runtime.spawn(async move {
-                if let Err(error) = call.await {
-                    tracing::error!(%error, "the system refused the request");
-                }
-            });
+    spawn_tokio(async move {
+        if let Err(error) = call.await {
+            tracing::error!(%error, "the system refused the request");
         }
-        Err(error) => tracing::error!(%error, "could not start the D-Bus runtime"),
-    }
+    });
 }
 
 #[derive(Debug, Clone, Copy)]

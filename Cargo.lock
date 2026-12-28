@@ -853,7 +853,7 @@ dependencies = [
  "log",
  "macaddr",
  "nix",
- "num-derive 0.4.2",
+ "num-derive",
  "num-traits",
  "pin-project",
  "serde",
@@ -1373,17 +1373,15 @@ dependencies = [
 name = "cosmic-applet-a11y"
 version = "1.12.0"
 dependencies = [
- "anyhow",
- "cosmic-client-toolkit",
- "cosmic-launch",
- "cosmic-protocols",
- "cosmic-settings-a11y-manager-subscription",
- "cosmic-settings-accessibility-subscription",
+ "cosmic-config",
+ "cosmic-gpui",
+ "cosmic-services",
+ "cosmic-theme",
+ "futures",
+ "gpui",
  "i18n-embed",
  "i18n-embed-fl",
- "libcosmic",
  "rust-embed",
- "tokio",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
@@ -1761,6 +1759,7 @@ dependencies = [
  "ron",
  "rustix 1.1.6",
  "serde",
+ "tokio",
  "unicode-segmentation",
  "zeroize",
 ]
@@ -1871,29 +1870,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cosmic-settings-a11y-manager-subscription"
-version = "1.12.0"
-source = "git+https://github.com/pop-os/cosmic-settings#5a98461ecf3ec107ed162566a27d607a8b5acb97"
-dependencies = [
- "cosmic-protocols",
- "iced_futures",
- "num-derive 0.5.1",
- "num-traits",
- "smithay-client-toolkit",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "cosmic-settings-accessibility-subscription"
-version = "1.12.0"
-source = "git+https://github.com/pop-os/cosmic-settings#5a98461ecf3ec107ed162566a27d607a8b5acb97"
+name = "cosmic-services"
+version = "0.1.0"
 dependencies = [
  "a11y-zbus",
+ "cosmic-client-toolkit",
  "futures",
- "iced_futures",
+ "log",
+ "rustix 1.1.6",
  "tokio",
- "tracing",
  "zbus 6.6.0",
 ]
 
@@ -6086,17 +6071,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "num-derive"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "num-integer"
 version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7190,7 +7164,7 @@ dependencies = [
  "maybe-rayon",
  "new_debug_unreachable",
  "noop_proc_macro",
- "num-derive 0.4.2",
+ "num-derive",
  "num-traits",
  "paste",
  "profiling",
