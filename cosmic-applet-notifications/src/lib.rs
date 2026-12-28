@@ -238,7 +238,10 @@ mod tests {
         let action = |id| (id, String::new());
         let custom = action(ActionId::Custom("reply".into()));
         assert_eq!(default_action(&[]), None);
-        assert_eq!(default_action(std::slice::from_ref(&custom)).as_deref(), Some("reply"));
+        assert_eq!(
+            default_action(std::slice::from_ref(&custom)).as_deref(),
+            Some("reply")
+        );
         assert_eq!(
             default_action(&[custom, action(ActionId::Default)]).as_deref(),
             Some("default")
