@@ -5,10 +5,10 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
-cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
 i18n-embed-fl.workspace = true
 i18n-embed.workspace = true
-libcosmic.workspace = true
+cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9e6edc85580d2283d5ae7ed4c9aabef983fc7bc3" }
 cosmic-login1-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
 rust-embed.workspace = true
 rustix.workspace = true

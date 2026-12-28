@@ -1555,11 +1555,11 @@ dependencies = [
 name = "cosmic-applet-power"
 version = "1.12.0"
 dependencies = [
- "cosmic-launch",
+ "cosmic-gpui",
  "cosmic-login1-zbus",
+ "gpui",
  "i18n-embed",
  "i18n-embed-fl",
- "libcosmic",
  "rust-embed",
  "rustix 1.1.6",
  "tokio",
