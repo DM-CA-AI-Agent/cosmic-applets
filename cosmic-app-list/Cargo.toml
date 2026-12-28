@@ -5,24 +5,19 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
-anyhow.workspace = true
 cosmic-app-list-config = { path = "cosmic-app-list-config" }
+cosmic-applet-toplevels = { path = "../cosmic-applet-toplevels" }
+cosmic-config.workspace = true
+cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
 cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
-cctk.workspace = true
-cosmic-protocols.workspace = true
+cosmic-services = { path = "../../cosmic-services", features = ["applications"] }
+freedesktop-desktop-entry = "0.8.4"
 futures.workspace = true
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9e6edc85580d2283d5ae7ed4c9aabef983fc7bc3" }
 i18n-embed.workspace = true
 i18n-embed-fl.workspace = true
-image = { version = "0.25.9", default-features = false }
-libcosmic = { workspace = true, features = ["desktop"] }
-memmap2 = "0.9.10"
-fastrand = "2.3.0"
 rust-embed.workspace = true
-rustix.workspace = true
-rustc-hash.workspace = true
-tokio.workspace = true
 tracing-log.workspace = true
 tracing-subscriber.workspace = true
 tracing.workspace = true
-url = "2.5.8"
 zbus.workspace = true

@@ -25,9 +25,7 @@ use cctk::{
     toplevel_info::{ToplevelInfoHandler, ToplevelInfoState},
     toplevel_management::{ToplevelManagerHandler, ToplevelManagerState},
     wayland_client::{
-        Connection, QueueHandle, WEnum,
-        globals::registry_queue_init,
-        protocol::{wl_output::WlOutput, wl_seat::WlSeat},
+        Connection, QueueHandle, WEnum, globals::registry_queue_init, protocol::wl_seat::WlSeat,
     },
     workspace::{WorkspaceHandler, WorkspaceState},
 };
@@ -40,6 +38,7 @@ pub use cctk::sctk::reexports::protocols::ext::{
     workspace::v1::client::ext_workspace_handle_v1::ExtWorkspaceHandleV1,
 };
 pub use cctk::toplevel_info::ToplevelInfo;
+pub use cctk::wayland_client::protocol::wl_output::WlOutput;
 pub use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State;
 
 /// What the compositor reports. The stream ends if the connection is lost.

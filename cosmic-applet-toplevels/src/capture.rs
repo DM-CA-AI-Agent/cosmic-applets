@@ -26,7 +26,7 @@ use cctk::{
 use crate::{AppData, Event, ExtForeignToplevelHandleV1};
 
 /// The longer side of a thumbnail, in pixels.
-const THUMBNAIL_SIZE: u32 = 128;
+const THUMBNAIL_SIZE: u32 = 256;
 /// No window is this large. A buffer size beyond it is not to be trusted.
 const MAX_SIDE: u32 = 16384;
 
@@ -286,7 +286,7 @@ mod tests {
         let red = [255, 0, 0, 255].repeat(512 * 256);
         let image = thumbnail(512, 256, red).unwrap();
         let size = image.size(0);
-        assert_eq!((size.width.0, size.height.0), (128, 64));
+        assert_eq!((size.width.0, size.height.0), (256, 128));
         assert_eq!(&image.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
     }
 }
