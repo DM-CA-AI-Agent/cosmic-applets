@@ -5,10 +5,9 @@ use rustc_hash::FxHashMap;
 
 use std::{
     fmt::Debug,
-    hash::Hash,
     sync::{
-        Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -18,40 +17,34 @@ use bluer::{
     agent::{Agent, AgentHandle},
 };
 
-use cosmic::{
-    iced::stream,
-    iced::{
-        self, Subscription,
-        futures::{SinkExt, StreamExt},
-    },
-};
-
-use futures::{FutureExt, stream::FuturesUnordered};
+use cosmic_gpui::applet::spawn_tokio;
+use futures::{FutureExt, StreamExt, channel::mpsc, stream::FuturesUnordered};
 use tokio::{
     spawn,
     sync::{
-        Mutex, RwLock,
+        Mutex,
         mpsc::{Receiver, Sender, channel},
     },
     task::JoinHandle,
 };
 
-static TICK: LazyLock<RwLock<Duration>> = LazyLock::new(|| RwLock::new(Duration::from_secs(10)));
+/// Seconds between looks at the adapter.
+static TICK: AtomicU64 = AtomicU64::new(10);
 static DISCOVERY: AtomicBool = AtomicBool::new(false);
 
 pub fn set_discovery(v: bool) {
     DISCOVERY.store(v, Ordering::Relaxed);
 }
 
-pub async fn set_tick(duration: Duration) {
-    let mut guard = TICK.write().await;
-    *guard = duration;
+/// Looks more often while the popup is open.
+pub fn set_tick(duration: Duration) {
+    TICK.store(duration.as_secs().max(1), Ordering::Relaxed);
 }
 
 pub async fn tick(interval: &mut tokio::time::Interval) {
-    let guard = TICK.read().await;
-    if *guard != interval.period() {
-        *interval = tokio::time::interval(*guard);
+    let wanted = Duration::from_secs(TICK.load(Ordering::Relaxed));
+    if wanted != interval.period() {
+        *interval = tokio::time::interval(wanted);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     }
     interval.tick().await;
@@ -85,106 +78,96 @@ fn rfkill_path_var() -> std::ffi::OsString {
     path
 }
 
-#[inline]
-pub fn bluetooth_subscription<I: 'static + Hash + Copy + Send + Sync + Debug>(
-    id: I,
-) -> iced::Subscription<BluerEvent> {
-    Subscription::run_with(id, |_| {
-        stream::channel(
-            50,
-            move |mut output: futures::channel::mpsc::Sender<BluerEvent>| async move {
-                let mut retry_count = 0u32;
+/// Connects to BlueZ and reports what it says.
+pub fn connect() -> mpsc::UnboundedReceiver<BluerEvent> {
+    let (output, events) = mpsc::unbounded();
+    spawn_tokio(async move {
+        let mut retry_count = 0u32;
 
-                // Initialize connection.
-                let mut session_state = loop {
-                    if let Ok(session) = Session::new().await
-                        && let Ok(state) = BluerSessionState::new(session).await
-                    {
-                        break state;
-                    }
+        // Initialize connection.
+        let mut session_state = loop {
+            if let Ok(session) = Session::new().await
+                && let Ok(state) = BluerSessionState::new(session).await
+            {
+                break state;
+            }
 
-                    retry_count = retry_count.saturating_add(1);
-                    () = tokio::time::sleep(Duration::from_millis(
-                        2_u64.saturating_pow(retry_count).min(68719476734),
-                    ))
-                    .await;
-                };
+            retry_count = retry_count.saturating_add(1);
+            () = tokio::time::sleep(Duration::from_millis(
+                2_u64.saturating_pow(retry_count).min(68719476734),
+            ))
+            .await;
+        };
 
-                let state = bluer_state(&session_state.adapter).await;
+        let state = bluer_state(&session_state.adapter).await;
 
-                // reconnect to paired and trusted devices
-                if state.bluetooth_enabled {
-                    for d in &state.devices {
-                        if d.paired_and_trusted()
-                            && !matches!(d.status, BluerDeviceStatus::Connected)
-                        {
-                            _ = session_state
-                                .req_tx
-                                .send(BluerRequest::ConnectDevice(d.address))
-                                .await;
-                        }
-                    }
+        // reconnect to paired and trusted devices
+        if state.bluetooth_enabled {
+            for d in &state.devices {
+                if d.paired_and_trusted() && !matches!(d.status, BluerDeviceStatus::Connected) {
+                    _ = session_state
+                        .req_tx
+                        .send(BluerRequest::ConnectDevice(d.address))
+                        .await;
                 }
-                _ = output
-                    .send(BluerEvent::Init {
-                        sender: session_state.req_tx.clone(),
-                        state: state.clone(),
-                    })
-                    .await;
+            }
+        }
+        output
+            .unbounded_send(BluerEvent::Init {
+                sender: session_state.req_tx.clone(),
+                state: state.clone(),
+            })
+            .ok();
 
-                let mut event_handler = async |event| {
-                    let message = match event {
-                        BluerSessionEvent::ChangesProcessed(state) => {
-                            BluerEvent::DevicesChanged { state }
-                        }
+        let event_handler = |event| {
+            let message = match event {
+                BluerSessionEvent::ChangesProcessed(state) => BluerEvent::DevicesChanged { state },
 
-                        BluerSessionEvent::RequestResponse {
-                            req,
-                            state,
-                            err_msg,
-                        } => BluerEvent::RequestResponse {
-                            req,
-                            state,
-                            err_msg,
-                        },
+                BluerSessionEvent::RequestResponse {
+                    req,
+                    state,
+                    err_msg,
+                } => BluerEvent::RequestResponse {
+                    req,
+                    state,
+                    err_msg,
+                },
 
-                        BluerSessionEvent::AgentEvent(e) => BluerEvent::AgentEvent(e),
-                    };
+                BluerSessionEvent::AgentEvent(e) => BluerEvent::AgentEvent(e),
+            };
 
-                    _ = output.send(message).await;
-                };
+            output.unbounded_send(message).ok();
+        };
 
-                let mut interval = tokio::time::interval(Duration::from_secs(10));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    let Some(mut session_rx) = session_state.rx.take() else {
-                        break;
-                    };
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let Some(mut session_rx) = session_state.rx.take() else {
+                break;
+            };
 
-                    if let Some(event) = session_rx.recv().await {
-                        event_handler(event).await;
-                        // Consume any additional available events.
-                        let mut count = 0;
-                        while let Ok(event) = session_rx.try_recv() {
-                            event_handler(event).await;
-                            count += 1;
-                            if count == 100 {
-                                break;
-                            }
-                        }
-                    } else {
+            if let Some(event) = session_rx.recv().await {
+                event_handler(event);
+                // Consume any additional available events.
+                let mut count = 0;
+                while let Ok(event) = session_rx.try_recv() {
+                    event_handler(event);
+                    count += 1;
+                    if count == 100 {
                         break;
                     }
-
-                    session_state.rx = Some(session_rx);
-                    interval.tick().await;
                 }
+            } else {
+                break;
+            }
 
-                _ = output.send(BluerEvent::Finished).await;
-                futures::future::pending().await
-            },
-        )
-    })
+            session_state.rx = Some(session_rx);
+            interval.tick().await;
+        }
+
+        output.unbounded_send(BluerEvent::Finished).ok();
+    });
+    events
 }
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -196,6 +179,7 @@ pub enum BluerRequest {
     CancelConnect(Address),
 }
 
+#[allow(dead_code, reason = "`req` says which request this answers, for logs")]
 #[derive(Debug, Clone)]
 pub enum BluerEvent {
     RequestResponse {
@@ -339,13 +323,14 @@ pub enum BluerSessionEvent {
     AgentEvent(BluerAgentEvent),
 }
 
+#[allow(dead_code, reason = "the applet only asks about confirmations so far")]
 #[derive(Debug, Clone)]
 pub enum BluerAgentEvent {
     DisplayPinCode(BluerDevice, String),
     DisplayPasskey(BluerDevice, String),
     RequestPinCode(BluerDevice),
     RequestPasskey(BluerDevice),
-    RequestConfirmation(BluerDevice, String, Sender<bool>), // Note mpsc channel is used bc the sender must be cloned in the iced Message machinery
+    RequestConfirmation(BluerDevice, String, Sender<bool>), // Note mpsc channel is used bc the sender must be cloned in message passing
     RequestDeviceAuthorization(BluerDevice, Sender<bool>),
 }
 

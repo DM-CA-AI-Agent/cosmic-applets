@@ -7,11 +7,11 @@ license = "GPL-3.0-only"
 [dependencies]
 anyhow.workspace = true
 bluer = { version = "0.17", features = ["bluetoothd", "id"] }
-cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
+cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
 futures.workspace = true
 i18n-embed-fl.workspace = true
 i18n-embed.workspace = true
-libcosmic.workspace = true
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9e6edc85580d2283d5ae7ed4c9aabef983fc7bc3" }
 fastrand = "2.3.0"
 rust-embed.workspace = true
 rustc-hash.workspace = true
