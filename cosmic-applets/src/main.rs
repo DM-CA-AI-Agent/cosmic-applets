@@ -31,7 +31,10 @@ fn main() -> cosmic::iced::Result {
             Ok(())
         }
         "cosmic-applet-status-area" => cosmic_applet_status_area::run(),
-        "cosmic-applet-tiling" => cosmic_applet_tiling::run(),
+        "cosmic-applet-tiling" => {
+            cosmic_applet_tiling::run();
+            Ok(())
+        }
         "cosmic-applet-time" => cosmic_applet_time::run(),
         "cosmic-applet-workspaces" => cosmic_applet_workspaces::run(),
         "cosmic-applet-input-sources" => {

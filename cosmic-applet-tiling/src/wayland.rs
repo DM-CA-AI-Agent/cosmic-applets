@@ -17,14 +17,10 @@ use cctk::{
     wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
     workspace::{WorkspaceHandler, WorkspaceState},
 };
-use cosmic::iced::futures;
 use cosmic_protocols::workspace::v2::client::zcosmic_workspace_handle_v2::TilingState;
-use futures::{SinkExt, channel::mpsc, executor::block_on};
+use futures::channel::mpsc;
 use rustc_hash::FxHashSet;
-use std::os::{
-    fd::{FromRawFd, RawFd},
-    unix::net::UnixStream,
-};
+use std::os::unix::net::UnixStream;
 use tracing::error;
 use wayland_client::{
     Connection, QueueHandle,
@@ -38,16 +34,13 @@ pub enum AppRequest {
     DefaultBehavior(TilingState),
 }
 
-pub fn spawn_workspaces(tx: mpsc::Sender<TilingState>) -> SyncSender<AppRequest> {
+/// Follows the tiling state of this panel's output on a thread of its own.
+/// Call once GPUI has connected: it takes `WAYLAND_SOCKET` for itself.
+pub fn spawn_workspaces(
+    socket: Option<UnixStream>,
+    tx: mpsc::UnboundedSender<TilingState>,
+) -> SyncSender<AppRequest> {
     let (workspaces_tx, workspaces_rx) = calloop::channel::sync_channel(100);
-
-    let socket = std::env::var("X_PRIVILEGED_WAYLAND_SOCKET")
-        .ok()
-        .and_then(|fd| {
-            fd.parse::<RawFd>()
-                .ok()
-                .map(|fd| unsafe { UnixStream::from_raw_fd(fd) })
-        });
 
     let conn = if let Some(socket) = socket {
         Connection::from_socket(socket)
@@ -155,7 +148,7 @@ pub fn spawn_workspaces(tx: mpsc::Sender<TilingState>) -> SyncSender<AppRequest>
 #[derive(Debug)]
 pub struct State {
     running: bool,
-    tx: mpsc::Sender<TilingState>,
+    tx: mpsc::UnboundedSender<TilingState>,
     configured_output: String,
     expected_output: Option<WlOutput>,
     output_state: OutputState,
@@ -221,7 +214,7 @@ impl OutputHandler for State {
             if self.have_workspaces
                 && let Some(s) = self.tiling_state()
             {
-                let _ = block_on(self.tx.send(s));
+                let _ = self.tx.unbounded_send(s);
             }
         }
     }
@@ -251,7 +244,7 @@ impl WorkspaceHandler for State {
     fn done(&mut self) {
         self.have_workspaces = true;
         if let Some(s) = self.tiling_state() {
-            let _ = block_on(self.tx.send(s));
+            let _ = self.tx.unbounded_send(s);
         }
     }
 }
