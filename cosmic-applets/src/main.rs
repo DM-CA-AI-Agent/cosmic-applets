@@ -30,7 +30,10 @@ fn main() -> cosmic::iced::Result {
             Ok(())
         }
         "cosmic-applet-network" => cosmic_applet_network::run(),
-        "cosmic-applet-notifications" => cosmic_applet_notifications::run(),
+        "cosmic-applet-notifications" => {
+            cosmic_applet_notifications::run();
+            Ok(())
+        }
         "cosmic-applet-osk" => {
             cosmic_applet_osk::run();
             Ok(())

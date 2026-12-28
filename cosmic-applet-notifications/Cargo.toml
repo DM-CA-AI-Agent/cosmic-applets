@@ -5,24 +5,22 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
-cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
-cosmic-notifications-util = { git = "https://github.com/pop-os/cosmic-notifications" }
-cosmic-notifications-config = { git = "https://github.com/pop-os/cosmic-notifications" }
-anyhow.workspace = true
-libcosmic.workspace = true
-tokio.workspace = true
-# cosmic-notifications-util = { path = "../../cosmic-notifications-daemon/cosmic-notifications-util" }
-# cosmic-notifications-config = { path = "../../cosmic-notifications-daemon/cosmic-notifications-config" }
-futures-util = { workspace = true, features = ["sink"] }
-tracing-subscriber.workspace = true
-tracing-log.workspace = true
-tracing.workspace = true
-# Application i18n
+cosmic-config.workspace = true
+cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
+cosmic-notifications-config = { path = "../../cosmic-notifications/cosmic-notifications-config" }
+cosmic-notifications-util = { path = "../../cosmic-notifications/cosmic-notifications-util" }
+futures.workspace = true
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9e6edc85580d2283d5ae7ed4c9aabef983fc7bc3" }
+image = { version = "0.25.9", default-features = false }
 i18n-embed = { workspace = true, features = [
     "fluent-system",
     "desktop-requester",
 ] }
 i18n-embed-fl.workspace = true
 rust-embed.workspace = true
-zbus = { workspace = true, features = ["tokio", "p2p"] }
+rustix.workspace = true
+tracing-log.workspace = true
+tracing-subscriber.workspace = true
+tracing.workspace = true
 url = "2.5.8"
+zbus = { workspace = true, features = ["tokio", "p2p"] }
