@@ -10,7 +10,7 @@ cctk.workspace = true
 cosmic-protocols.workspace = true
 freedesktop-desktop-entry = "0.8.4"
 futures.workspace = true
-gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "722d2d5dae322eef0113fd54f5fcdf5746791f36" }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "afe5d528ef8883c23f7c44e1e02347c46fe06a61" }
 image = { version = "0.25.9", default-features = false }
 memmap2 = "0.9.10"
 rustix = { workspace = true, features = ["fs"] }
