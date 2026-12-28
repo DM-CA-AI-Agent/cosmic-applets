@@ -11,7 +11,7 @@ i18n-embed-fl.workspace = true
 i18n-embed.workspace = true
 cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
 futures.workspace = true
-gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d" }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "722d2d5dae322eef0113fd54f5fcdf5746791f36" }
 rust-embed.workspace = true
 tokio.workspace = true
 tracing-log.workspace = true
