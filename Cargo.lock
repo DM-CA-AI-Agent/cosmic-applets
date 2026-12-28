@@ -1607,13 +1607,14 @@ name = "cosmic-applet-time"
 version = "1.12.0"
 dependencies = [
  "cosmic-applets-config",
- "cosmic-launch",
+ "cosmic-gpui",
  "cosmic-login1-zbus",
+ "futures",
+ "gpui",
  "i18n-embed",
  "i18n-embed-fl",
  "icu",
  "jiff 1.1.0",
- "libcosmic",
  "rust-embed",
  "timedate1-zbus",
  "tokio",

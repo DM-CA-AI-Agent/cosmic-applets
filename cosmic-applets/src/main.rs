@@ -38,7 +38,10 @@ fn main() -> cosmic::iced::Result {
             cosmic_applet_tiling::run();
             Ok(())
         }
-        "cosmic-applet-time" => cosmic_applet_time::run(),
+        "cosmic-applet-time" => {
+            cosmic_applet_time::run();
+            Ok(())
+        }
         "cosmic-applet-workspaces" => cosmic_applet_workspaces::run(),
         "cosmic-applet-input-sources" => {
             cosmic_applet_input_sources::run();
