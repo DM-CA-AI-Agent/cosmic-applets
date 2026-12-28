@@ -1,0 +1,17 @@
+[package]
+name = "cosmic-applet-toplevels"
+version = "1.12.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow.workspace = true
+cctk.workspace = true
+cosmic-protocols.workspace = true
+freedesktop-desktop-entry = "0.8.4"
+futures.workspace = true
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9e6edc85580d2283d5ae7ed4c9aabef983fc7bc3" }
+image = { version = "0.25.9", default-features = false }
+memmap2 = "0.9.10"
+rustix = { workspace = true, features = ["fs"] }
+tracing.workspace = true

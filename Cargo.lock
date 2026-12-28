@@ -1479,15 +1479,11 @@ dependencies = [
 name = "cosmic-applet-minimize"
 version = "1.12.0"
 dependencies = [
- "anyhow",
- "i18n-embed",
- "i18n-embed-fl",
- "image",
- "libcosmic",
- "memmap2 0.9.12",
- "rust-embed",
- "rustix 1.1.6",
- "tokio",
+ "cosmic-applet-toplevels",
+ "cosmic-gpui",
+ "freedesktop-desktop-entry",
+ "futures",
+ "gpui",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
@@ -1624,6 +1620,22 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "zbus 6.6.0",
+]
+
+[[package]]
+name = "cosmic-applet-toplevels"
+version = "1.12.0"
+dependencies = [
+ "anyhow",
+ "cosmic-client-toolkit",
+ "cosmic-protocols",
+ "freedesktop-desktop-entry",
+ "futures",
+ "gpui",
+ "image",
+ "memmap2 0.9.12",
+ "rustix 1.1.6",
+ "tracing",
 ]
 
 [[package]]

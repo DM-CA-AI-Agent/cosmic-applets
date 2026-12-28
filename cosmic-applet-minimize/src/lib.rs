@@ -1,470 +1,249 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-mod localize;
-pub(crate) mod wayland_handler;
-pub(crate) mod wayland_subscription;
-pub(crate) mod window_image;
+use std::{os::unix::net::UnixStream, path::PathBuf, sync::Arc};
 
-use std::borrow::Cow;
-
-use crate::localize::localize;
-use cosmic::{
-    Task, app,
-    applet::cosmic_panel_config::PanelAnchor,
-    cctk::{
-        sctk::reexports::calloop, toplevel_info::ToplevelInfo,
-        wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
-    },
-    desktop::fde,
-    iced::{Alignment, Length, Limits, Rectangle, Subscription, id::Id as WidgetId, theme, window},
-    surface,
-    widget::{autosize::autosize, mouse_area},
+use cosmic_applet_toplevels::{
+    Event, ExtForeignToplevelHandleV1, Request, Requests, State, ToplevelInfo, connect,
+    desktop_entry,
 };
+use cosmic_gpui::applet::{Applet, Tooltip, autosize, privileged_socket};
+use cosmic_gpui::{CosmicTheme, lookup_icon, radius, rgba};
+use freedesktop_desktop_entry::get_languages_from_env;
+use futures::StreamExt;
+use gpui::{Context, ImageSource, RenderImage, SharedString, Window, div, img, prelude::*, px};
 
-use cosmic::iced::widget::{Column, Row, text};
+const APP_ID: &str = "com.system76.CosmicAppletMinimize";
 
-use cosmic::{Element, widget::tooltip};
-use std::sync::LazyLock;
-use wayland_subscription::{
-    ToplevelRequest, ToplevelUpdate, WaylandImage, WaylandRequest, WaylandUpdate,
-};
-
-static AUTOSIZE_MAIN_ID: LazyLock<WidgetId> = LazyLock::new(|| WidgetId::new("autosize-main"));
-
-pub fn run() -> cosmic::iced::Result {
-    localize();
-    cosmic::applet::run::<Minimize>(())
+pub fn run() {
+    let socket = privileged_socket();
+    Applet::from_env().run(APP_ID, move |applet, _, cx| {
+        cx.new(|cx| Minimize::new(applet, socket, cx))
+    });
 }
 
-pub struct App {
-    desktop_entry: fde::DesktopEntry,
-    name: String,
-    icon_source: fde::IconSource,
-    toplevel_info: ToplevelInfo,
-    wayland_image: Option<WaylandImage>,
+/// A minimized window.
+struct Minimized {
+    handle: ExtForeignToplevelHandleV1,
+    app_id: String,
+    name: SharedString,
+    icon: Option<PathBuf>,
+    thumbnail: Option<Arc<RenderImage>>,
+    tooltip: Tooltip,
 }
 
-#[derive(Default)]
 struct Minimize {
-    core: cosmic::app::Core,
+    applet: Applet,
     locales: Vec<String>,
-    desktop_entries: Vec<fde::DesktopEntry>,
-    apps: Vec<App>,
-    tx: Option<calloop::channel::Sender<WaylandRequest>>,
-    overflow_popup: Option<window::Id>,
+    windows: Vec<Minimized>,
+    requests: Option<Requests>,
 }
 
 impl Minimize {
-    fn max_icon_count(&self) -> Option<usize> {
-        let mut index = None;
-        let Some(max_major_axis_len) = self.core.applet.suggested_bounds.as_ref().map(|c| {
-            // if we have a configure for width and height, we're in a overflow popup
-            match self.core.applet.anchor {
-                PanelAnchor::Top | PanelAnchor::Bottom => c.width as u32,
-                PanelAnchor::Left | PanelAnchor::Right => c.height as u32,
+    fn new(applet: Applet, socket: Option<UnixStream>, cx: &mut Context<Self>) -> Self {
+        let requests = match connect(socket) {
+            Ok((requests, mut events)) => {
+                cx.spawn(async move |this, cx| {
+                    while let Some(event) = events.next().await {
+                        if this
+                            .update(cx, |this, cx| this.on_event(event, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                Some(requests)
             }
-        }) else {
-            return index;
+            Err(error) => {
+                tracing::error!(%error, "cannot list windows");
+                None
+            }
         };
-        let button_total_size = self.core.applet.suggested_size(true).0
-            + self.core.applet.suggested_padding(true).0 * 2
-            + 4;
-        let btn_count = max_major_axis_len / button_total_size as u32;
-        if btn_count >= self.apps.len() as u32 {
-            index = None;
-        } else {
-            index = Some((btn_count as usize).max(2).min(self.apps.len()));
+        Self {
+            applet,
+            locales: get_languages_from_env(),
+            windows: Vec::new(),
+            requests,
         }
-        index
     }
 
-    fn find_new_desktop_entry(&mut self, appid: &str) -> fde::DesktopEntry {
-        let unicase_appid = fde::unicase::Ascii::new(appid);
+    fn request(&self, request: Request) {
+        if let Some(requests) = &self.requests {
+            requests.send(request);
+        }
+    }
 
-        let de = if let Some(de) = fde::find_app_by_id(&self.desktop_entries, unicase_appid) {
-            de
-        } else {
-            // Update desktop entries in case it was not found.
-            self.update_desktop_entries();
-            if let Some(appid) = fde::find_app_by_id(&self.desktop_entries, unicase_appid) {
-                appid
-            } else {
-                tracing::warn!(appid, "could not find desktop entry for app");
-                let mut entry = fde::DesktopEntry {
-                    appid: appid.to_owned(),
-                    groups: Default::default(),
-                    path: Default::default(),
-                    ubuntu_gettext_domain: None,
+    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Toplevel(info) if info.state.contains(&State::Minimized) => self.keep(*info),
+            Event::Toplevel(info) => self.remove(&info.foreign_toplevel, cx),
+            Event::Closed(handle) => self.remove(&handle, cx),
+            Event::Thumbnail(handle, image) => {
+                match self.windows.iter_mut().find(|w| w.handle == handle) {
+                    Some(window) => {
+                        if let Some(old) = window.thumbnail.replace(image) {
+                            cx.drop_image(old, None);
+                        }
+                    }
+                    None => return,
+                }
+            }
+            Event::Output { .. } | Event::OutputRemoved(_) | Event::ActiveWorkspaces(_) => return,
+        }
+        cx.notify();
+    }
+
+    /// Adds or updates a minimized window.
+    fn keep(&mut self, info: ToplevelInfo) {
+        let handle = info.foreign_toplevel;
+        let known = self.windows.iter().position(|w| w.handle == handle);
+        if let Some(index) = known
+            && self.windows[index].app_id == info.app_id
+        {
+            return;
+        }
+        let entry = desktop_entry(&info.app_id, &self.locales);
+        let name = entry
+            .full_name(&self.locales)
+            .map_or_else(|| info.app_id.clone(), |name| name.into_owned());
+        let window = Minimized {
+            icon: lookup_icon(entry.icon().unwrap_or(&entry.appid)),
+            name: name.into(),
+            app_id: info.app_id,
+            handle: handle.clone(),
+            thumbnail: None,
+            tooltip: Tooltip::default(),
+        };
+        match known {
+            Some(index) => {
+                let thumbnail = self.windows[index].thumbnail.take();
+                self.windows[index] = Minimized {
+                    thumbnail,
+                    ..window
                 };
-                entry.add_desktop_entry("Name".to_string(), appid.to_owned());
-                return entry;
             }
-        };
-
-        de.clone()
-    }
-
-    // Cache all desktop entries to use when new apps are added to the dock.
-    fn update_desktop_entries(&mut self) {
-        self.desktop_entries = fde::Iter::new(fde::default_paths())
-            .filter_map(|p| fde::DesktopEntry::from_path(p, Some(&self.locales)).ok())
-            .collect::<Vec<_>>();
-    }
-}
-
-#[derive(Debug, Clone)]
-enum Message {
-    Wayland(WaylandUpdate),
-    Activate(ExtForeignToplevelHandleV1),
-    Closed(window::Id),
-    OpenOverflowPopup,
-    CloseOverflowPopup,
-    Surface(surface::Action<Message>),
-}
-
-impl cosmic::Application for Minimize {
-    type Message = Message;
-    type Executor = cosmic::SingleThreadExecutor;
-    type Flags = ();
-    const APP_ID: &'static str = "com.system76.CosmicAppletMinimize";
-
-    fn init(core: cosmic::app::Core, _flags: ()) -> (Self, app::Task<Message>) {
-        let mut app = Self {
-            core,
-            locales: fde::get_languages_from_env(),
-            ..Default::default()
-        };
-
-        app.update_desktop_entries();
-        let t =
-            window::minimize::<cosmic::Action<Message>>(app.core.main_window_id().unwrap(), true);
-        (app, t)
-    }
-
-    fn core(&self) -> &cosmic::app::Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut cosmic::app::Core {
-        &mut self.core
-    }
-
-    fn style(&self) -> Option<theme::Style> {
-        Some(cosmic::applet::style())
-    }
-
-    fn update(&mut self, message: Message) -> app::Task<Message> {
-        match message {
-            Message::Wayland(update) => match update {
-                WaylandUpdate::Init(tx) => {
-                    self.tx = Some(tx);
-                }
-                WaylandUpdate::Finished => {
-                    std::process::exit(1);
-                }
-                WaylandUpdate::Toplevel(t) => match t {
-                    ToplevelUpdate::Add(toplevel_info) | ToplevelUpdate::Update(toplevel_info) => {
-                        // Temporarily take ownership to appease the borrow checker.
-                        let mut apps = std::mem::take(&mut self.apps);
-
-                        if let Some(pos) = apps.iter().position(|a| {
-                            a.toplevel_info.foreign_toplevel == toplevel_info.foreign_toplevel
-                        }) {
-                            if apps[pos].toplevel_info.app_id != toplevel_info.app_id {
-                                apps[pos].desktop_entry =
-                                    self.find_new_desktop_entry(&toplevel_info.app_id);
-                                apps[pos].icon_source = fde::IconSource::from_unknown(
-                                    apps[pos]
-                                        .desktop_entry
-                                        .icon()
-                                        .unwrap_or(&apps[pos].desktop_entry.appid),
-                                );
-                            }
-                            apps[pos].toplevel_info = toplevel_info;
-                        } else {
-                            let desktop_entry = self.find_new_desktop_entry(&toplevel_info.app_id);
-
-                            apps.push(App {
-                                name: desktop_entry
-                                    .full_name(&self.locales)
-                                    .unwrap_or(Cow::Borrowed(&desktop_entry.appid))
-                                    .into_owned(),
-                                icon_source: fde::IconSource::from_unknown(
-                                    desktop_entry.icon().unwrap_or(&desktop_entry.appid),
-                                ),
-                                desktop_entry,
-                                toplevel_info,
-                                wayland_image: None,
-                            });
-                        }
-
-                        self.apps = apps;
-
-                        return window::maximize(self.core.main_window_id().unwrap(), true);
-                    }
-                    ToplevelUpdate::Remove(handle) => {
-                        let prev_was_empty = self.apps.is_empty();
-                        self.apps
-                            .retain(|a| a.toplevel_info.foreign_toplevel != handle);
-                        self.apps.shrink_to_fit();
-                        let changed = prev_was_empty != self.apps.is_empty();
-                        if self.apps.is_empty() && changed {
-                            // hide the window
-                            return window::minimize(self.core.main_window_id().unwrap(), true);
-                        }
-                    }
-                },
-                WaylandUpdate::Image(handle, img) => {
-                    if let Some(pos) = self
-                        .apps
-                        .iter()
-                        .position(|a| a.toplevel_info.foreign_toplevel == handle)
-                    {
-                        self.apps[pos].wayland_image = Some(img);
-                    }
-                }
-            },
-            Message::Activate(handle) => {
-                if let Some(tx) = self.tx.as_ref() {
-                    let _ = tx.send(WaylandRequest::Toplevel(ToplevelRequest::Activate(handle)));
-                }
-            }
-            Message::Closed(id) => {
-                if self.overflow_popup.is_some_and(|i| i == id) {
-                    self.overflow_popup = None;
-                }
-            }
-            Message::OpenOverflowPopup => {
-                if let Some(id) = self.overflow_popup.take() {
-                    return cosmic::surface::surface_task(cosmic::surface::action::destroy_popup(
-                        id,
-                    ));
-                } else {
-                    return cosmic::surface::surface_task(cosmic::surface::action::app_popup(
-                        |_| Default::default(),
-                        |app: &mut Self| {
-                            let new_id = window::Id::unique();
-                            let pos = app.max_icon_count().unwrap_or_default();
-
-                            app.overflow_popup = Some(new_id);
-                            let icon_size = app.core.applet.suggested_size(true).0 as u32
-                                + 2 * app.core.applet.suggested_padding(true).1 as u32;
-                            let spacing = app.core.system_theme().cosmic().space_xxs() as u32;
-                            let major_axis_len =
-                                (icon_size + spacing) * (pos.saturating_sub(1) as u32);
-                            let rectangle = match app.core.applet.anchor {
-                                PanelAnchor::Top | PanelAnchor::Bottom => Rectangle {
-                                    x: major_axis_len as i32,
-                                    y: 0,
-                                    width: icon_size as i32,
-                                    height: icon_size as i32,
-                                },
-                                PanelAnchor::Left | PanelAnchor::Right => Rectangle {
-                                    x: 0,
-                                    y: major_axis_len as i32,
-                                    width: icon_size as i32,
-                                    height: icon_size as i32,
-                                },
-                            };
-                            let mut popup_settings = app.core.applet.get_popup_settings(
-                                app.core.main_window_id().unwrap(),
-                                new_id,
-                                None,
-                                None,
-                                None,
-                            );
-                            popup_settings.positioner.anchor_rect = rectangle;
-                            popup_settings
-                        },
-                        None,
-                    ));
-                }
-            }
-            Message::CloseOverflowPopup => todo!(),
-            Message::Surface(a) => {
-                return cosmic::task::message(cosmic::Action::Surface(a));
+            None => {
+                self.windows.push(window);
+                // A picture is taken once, as the window is minimized.
+                self.request(Request::Capture(handle));
             }
         }
-        Task::none()
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        wayland_subscription::wayland_subscription().map(Message::Wayland)
-    }
-
-    fn view(&self) -> Element<'_, Self::Message> {
-        let max_icon_count = self.max_icon_count().map_or(self.apps.len(), |n| {
-            if n < self.apps.len() {
-                n - 1
-            } else {
-                self.apps.len()
+    fn remove(&mut self, handle: &ExtForeignToplevelHandleV1, cx: &mut Context<Self>) {
+        if let Some(index) = self.windows.iter().position(|w| w.handle == *handle) {
+            let mut window = self.windows.remove(index);
+            window.tooltip.hide(cx);
+            if let Some(image) = window.thumbnail {
+                cx.drop_image(image, None);
             }
-        });
-        let (width, _) = self.core.applet.suggested_size(false);
-        let (major_padding, cross_padding) = self.core.applet.suggested_padding(false);
-        let padding = if matches!(
-            self.core.applet.anchor,
-            PanelAnchor::Top | PanelAnchor::Bottom
-        ) {
-            (major_padding, cross_padding)
+        }
+    }
+}
+
+/// `width` by `height` scaled so that the longer side is `side`.
+fn fit(width: f32, height: f32, side: f32) -> (f32, f32) {
+    let ratio = side / width.max(height).max(1.0);
+    (width * ratio, height * ratio)
+}
+
+impl Render for Minimize {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = CosmicTheme::get(cx);
+        let layer = theme.background(theme.frosted_applets);
+        let divider = rgba(layer.divider);
+        let hover = rgba(theme.text_button.hover);
+        let corners = radius(theme.radius_s());
+
+        let size = self.applet.size.get_applet_icon_size(false) as f32;
+        let along = f32::from(self.applet.size.get_applet_shrinkable_padding(false));
+        let across = f32::from(self.applet.size.get_applet_padding(false));
+        let (padding_x, padding_y) = if self.applet.is_horizontal() {
+            (along, across)
         } else {
-            (cross_padding, major_padding)
+            (across, along)
         };
-        let icon_buttons = self.apps[..max_icon_count].iter().map(|app| {
-            self.core
-                .applet
-                .applet_tooltip(
-                    Element::from(crate::window_image::WindowImage::new(
-                        app.wayland_image.clone(),
-                        &app.icon_source,
-                        width as f32,
-                        Message::Activate(app.toplevel_info.foreign_toplevel.clone()),
-                        padding,
-                    )),
-                    app.name.clone(),
-                    self.overflow_popup.is_some(),
-                    Message::Surface,
-                    None,
-                )
-                .into()
-        });
-        let overflow_btn = if max_icon_count < self.apps.len() {
-            let icon = match self.core.applet.anchor {
-                PanelAnchor::Bottom => "go-up-symbolic",
-                PanelAnchor::Left => "go-next-symbolic",
-                PanelAnchor::Right => "go-previous-symbolic",
-                PanelAnchor::Top => "go-down-symbolic",
+
+        let buttons = self.windows.iter().enumerate().map(|(index, window)| {
+            let handle = window.handle.clone();
+            let picture = match &window.thumbnail {
+                Some(image) => {
+                    let pixels = image.size(0);
+                    // The border takes a pixel on each side.
+                    let (width, height) =
+                        fit(pixels.width.0 as f32, pixels.height.0 as f32, size - 2.0);
+                    div()
+                        .relative()
+                        .border_1()
+                        .border_color(divider)
+                        .child(
+                            img(ImageSource::Render(image.clone()))
+                                .w(px(width))
+                                .h(px(height)),
+                        )
+                        .children(window.icon.clone().map(|icon| {
+                            let badge = px((width.max(height) / 3.0).round());
+                            img(icon)
+                                .absolute()
+                                .right(px(-2.0))
+                                .bottom(px(-2.0))
+                                .size(badge)
+                        }))
+                }
+                None => div().children(
+                    window
+                        .icon
+                        .clone()
+                        .map(|icon| img(icon).size(px(size - 2.0))),
+                ),
             };
-            let btn = self
-                .core
-                .applet
-                .icon_button(icon)
-                .on_press(Message::OpenOverflowPopup);
-
-            Some(btn.into())
-        } else {
-            None
-        };
-
-        let spacing = self.core.applet.spacing;
-        // TODO optional dividers on ends if detects app list neighbor
-        // not sure the best way to tell if there is an adjacent app-list
-        let icon_buttons = icon_buttons.chain(overflow_btn);
-        let content: Element<_> = if matches!(
-            self.core.applet.anchor,
-            PanelAnchor::Top | PanelAnchor::Bottom
-        ) {
-            Row::with_children(icon_buttons)
-                .align_y(Alignment::Center)
-                .height(Length::Shrink)
-                .width(Length::Shrink)
-                .spacing(spacing as f32)
-                .into()
-        } else {
-            Column::with_children(icon_buttons)
-                .align_x(Alignment::Center)
-                .height(Length::Shrink)
-                .width(Length::Shrink)
-                .spacing(spacing as f32)
-                .into()
-        };
-
-        let mut limits = Limits::NONE.min_width(1.).min_height(1.);
-
-        if let Some(b) = self.core.applet.suggested_bounds {
-            if b.width as i32 > 0 {
-                limits = limits.max_width(b.width);
-            }
-            if b.height as i32 > 0 {
-                limits = limits.max_height(b.height);
-            }
-        }
-
-        autosize(
-            if self.overflow_popup.is_some() {
-                mouse_area(content)
-                    .on_press(Message::CloseOverflowPopup)
-                    .into()
-            } else {
-                content
-            },
-            AUTOSIZE_MAIN_ID.clone(),
-        )
-        .limits(limits)
-        .into()
-    }
-
-    fn view_window(&self, _id: window::Id) -> Element<'_, Self::Message> {
-        let max_icon_count = self.max_icon_count().map_or(self.apps.len(), |n| {
-            if n < self.apps.len() {
-                n - 1
-            } else {
-                self.apps.len()
-            }
-        });
-        let (width, _) = self.core.applet.suggested_size(false);
-        let (major_padding, cross_padding) = self.core.applet.suggested_padding(false);
-        let padding = if matches!(
-            self.core.applet.anchor,
-            PanelAnchor::Top | PanelAnchor::Bottom
-        ) {
-            (major_padding, cross_padding)
-        } else {
-            (cross_padding, major_padding)
-        };
-        let icon_buttons = self.apps[max_icon_count..].iter().map(|app| {
-            tooltip(
-                Element::from(crate::window_image::WindowImage::new(
-                    app.wayland_image.clone(),
-                    &app.icon_source,
-                    width as f32,
-                    Message::Activate(app.toplevel_info.foreign_toplevel.clone()),
-                    padding,
-                )),
-                text(&app.name).shaping(text::Shaping::Advanced),
-                // tooltip::Position::FollowCursor,
-                // FIXME tooltip fails to appear when created as indicated in design
-                // maybe it should be a subsurface
-                match self.core.applet.anchor {
-                    PanelAnchor::Left => tooltip::Position::Right,
-                    PanelAnchor::Right => tooltip::Position::Left,
-                    PanelAnchor::Top => tooltip::Position::Bottom,
-                    PanelAnchor::Bottom => tooltip::Position::Top,
-                },
-            )
-            .snap_within_viewport(false)
-            .into()
+            div()
+                .id(index)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(size + padding_x * 2.0))
+                .h(px(size + padding_y * 2.0))
+                .rounded(corners)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(picture)
+                .on_hover(cx.listener(move |this, hovered: &bool, gpui_window, cx| {
+                    let applet = this.applet.clone();
+                    if let Some(window) = this.windows.get_mut(index) {
+                        let name = window.name.clone();
+                        window
+                            .tooltip
+                            .hover(*hovered, &applet, name, gpui_window, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.request(Request::Activate(handle.clone()));
+                }))
         });
 
-        // TODO optional dividers on ends if detects app list neighbor
-        // not sure the best way to tell if there is an adjacent app-list
-
-        self.core
-            .applet
-            .popup_container(
-                if matches!(
-                    self.core.applet.anchor,
-                    PanelAnchor::Top | PanelAnchor::Bottom
-                ) {
-                    Element::from(
-                        Row::with_children(icon_buttons)
-                            .align_y(Alignment::Center)
-                            .height(Length::Shrink)
-                            .width(Length::Shrink),
-                    )
-                } else {
-                    Column::with_children(icon_buttons)
-                        .align_x(Alignment::Center)
-                        .height(Length::Shrink)
-                        .width(Length::Shrink)
-                        .into()
-                },
-            )
-            .into()
+        let list = div()
+            .flex()
+            .gap(px(self.applet.spacing as f32))
+            .children(buttons);
+        let list = if self.applet.is_horizontal() {
+            list
+        } else {
+            list.flex_col()
+        };
+        div().size_full().child(autosize(list))
     }
+}
 
-    fn on_close_requested(&self, id: window::Id) -> Option<Self::Message> {
-        Some(Message::Closed(id))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnails_fit_the_cell() {
+        assert_eq!(fit(128.0, 64.0, 32.0), (32.0, 16.0));
+        assert_eq!(fit(64.0, 128.0, 32.0), (16.0, 32.0));
     }
 }

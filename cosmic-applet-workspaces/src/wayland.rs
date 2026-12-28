@@ -91,7 +91,10 @@ pub fn spawn_workspaces(
             })
             .unwrap();
         while state.running {
-            event_loop.dispatch(None, &mut state).unwrap();
+            if let Err(error) = event_loop.dispatch(None, &mut state) {
+                tracing::error!(%error, "lost the workspace connection");
+                break;
+            }
         }
     });
 

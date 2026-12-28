@@ -15,6 +15,7 @@ members = [
     "cosmic-applet-status-area",
     "cosmic-applet-tiling",
     "cosmic-applet-time",
+    "cosmic-applet-toplevels",
     "cosmic-applet-workspaces",
     "cosmic-panel-button",
     "cosmic-applet-input-sources",

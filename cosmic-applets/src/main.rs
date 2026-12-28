@@ -25,7 +25,10 @@ fn main() -> cosmic::iced::Result {
         "cosmic-applet-audio" => cosmic_applet_audio::run(),
         "cosmic-applet-battery" => cosmic_applet_battery::run(),
         "cosmic-applet-bluetooth" => cosmic_applet_bluetooth::run(),
-        "cosmic-applet-minimize" => cosmic_applet_minimize::run(),
+        "cosmic-applet-minimize" => {
+            cosmic_applet_minimize::run();
+            Ok(())
+        }
         "cosmic-applet-network" => cosmic_applet_network::run(),
         "cosmic-applet-notifications" => cosmic_applet_notifications::run(),
         "cosmic-applet-osk" => {
