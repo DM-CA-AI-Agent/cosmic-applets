@@ -1391,13 +1391,14 @@ dependencies = [
 name = "cosmic-applet-audio"
 version = "1.12.0"
 dependencies = [
- "cosmic-launch",
+ "cosmic-config",
+ "cosmic-gpui",
  "cosmic-settings-audio-client",
  "futures",
+ "gpui",
  "i18n-embed",
  "i18n-embed-fl",
  "intmap",
- "libcosmic",
  "mpris2-zbus",
  "rust-embed",
  "serde",

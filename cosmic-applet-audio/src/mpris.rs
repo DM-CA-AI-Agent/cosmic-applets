@@ -1,12 +1,10 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{borrow::Cow, fmt::Debug, hash::Hash, path::PathBuf};
+use std::{fmt::Debug, path::PathBuf};
 
-use cosmic::{
-    iced::futures::{self, SinkExt, StreamExt, future::OptionFuture},
-    iced::{self, Subscription, stream},
-};
+use cosmic_gpui::applet::spawn_tokio;
+use futures::{SinkExt, StreamExt, channel::mpsc, future::OptionFuture};
 use mpris2_zbus::{
     enumerator,
     media_player::MediaPlayer,
@@ -22,9 +20,10 @@ use zbus::{
 #[derive(Clone, Debug)]
 pub struct PlayerStatus {
     pub player: Player,
+    pub media_player: MediaPlayer,
     pub icon: Option<PathBuf>,
-    pub title: Option<Cow<'static, str>>,
-    pub artists: Option<Vec<Cow<'static, str>>>,
+    pub title: Option<String>,
+    pub artists: Option<Vec<String>>,
     pub status: PlaybackStatus,
     pub can_pause: bool,
     pub can_play: bool,
@@ -33,21 +32,16 @@ pub struct PlayerStatus {
 }
 
 impl PlayerStatus {
-    async fn new(player: Player) -> Option<Self> {
+    async fn new(player: Player, media_player: MediaPlayer) -> Option<Self> {
         let metadata = player.metadata().await.ok()?;
         let pathname = metadata.url().unwrap_or_default();
         let pathbuf = PathBuf::from(pathname);
 
-        let title = metadata
-            .title()
-            .or(pathbuf
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(|s| decode(s).map_or(None, |s| Some(s.into_owned()))))
-            .map(Cow::from);
-        let artists = metadata
-            .artists()
-            .map(|a| a.into_iter().map(Cow::from).collect::<Vec<_>>());
+        let title = metadata.title().or(pathbuf
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| decode(s).map_or(None, |s| Some(s.into_owned()))));
+        let artists = metadata.artists();
         let icon = metadata
             .art_url()
             .and_then(|u| url::Url::parse(&u).ok())
@@ -76,26 +70,25 @@ impl PlayerStatus {
             can_go_previous: can_go_previous.unwrap_or_default(),
             can_go_next: can_go_next.unwrap_or_default(),
             player,
+            media_player,
         })
     }
 }
 
-pub fn mpris_subscription<I: 'static + Hash + Copy + Send + Sync + Debug>(
-    id: I,
-) -> iced::Subscription<MprisUpdate> {
-    Subscription::run_with(id, |_| {
-        stream::channel(50, move |mut output| async move {
-            run(&mut output).await;
-            let _ = output.send(MprisUpdate::Finished).await;
-            futures::future::pending().await
-        })
-    })
+/// Follows the media player which is playing.
+pub fn connect() -> mpsc::Receiver<MprisUpdate> {
+    // Bounded, so that a player which changes quickly waits for the applet.
+    let (mut output, updates) = mpsc::channel(4);
+    spawn_tokio(async move {
+        run(&mut output).await;
+        output.send(MprisUpdate::Finished).await.ok();
+    });
+    updates
 }
 
 #[derive(Clone, Debug)]
 struct MprisPlayer {
     player: Player,
-    #[allow(dead_code)]
     media_player: MediaPlayer,
 }
 
@@ -119,13 +112,29 @@ pub enum MprisUpdate {
     Finished,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum MprisRequest {
     Play,
     Pause,
     Next,
     Previous,
     Raise,
+}
+
+/// Asks a player to do something.
+pub fn request(player: Player, media_player: MediaPlayer, request: MprisRequest) {
+    spawn_tokio(async move {
+        let result = match request {
+            MprisRequest::Play => player.play().await,
+            MprisRequest::Pause => player.pause().await,
+            MprisRequest::Next => player.next().await,
+            MprisRequest::Previous => player.previous().await,
+            MprisRequest::Raise => media_player.raise().await,
+        };
+        if let Err(error) = result {
+            tracing::error!(%error, ?request, "the media player refused");
+        }
+    });
 }
 
 struct State {
@@ -238,7 +247,7 @@ impl State {
     }
 }
 
-async fn run(output: &mut futures::channel::mpsc::Sender<MprisUpdate>) {
+async fn run(output: &mut mpsc::Sender<MprisUpdate>) {
     let mut state = match State::new().await {
         Ok(state) => state,
         Err(err) => {
@@ -248,14 +257,20 @@ async fn run(output: &mut futures::channel::mpsc::Sender<MprisUpdate>) {
     };
 
     loop {
-        if let Some(player) = &state.active_player {
-            if let Some(player_status) = PlayerStatus::new(player.player.clone()).await {
-                _ = output.send(MprisUpdate::Player(player_status)).await;
-            } else {
+        let update = if let Some(player) = &state.active_player {
+            let status =
+                PlayerStatus::new(player.player.clone(), player.media_player.clone()).await;
+            if status.is_none() {
                 tracing::error!("Failed to get player status.");
             }
+            status.map(MprisUpdate::Player)
         } else {
-            let _ = output.send(MprisUpdate::Setup).await;
+            Some(MprisUpdate::Setup)
+        };
+        if let Some(update) = update
+            && output.send(update).await.is_err()
+        {
+            return;
         }
 
         let metadata_changed_next = OptionFuture::from(
@@ -265,7 +280,10 @@ async fn run(output: &mut futures::channel::mpsc::Sender<MprisUpdate>) {
                 .map(|s| s.next()),
         );
         tokio::select! {
-            _ = metadata_changed_next, if state.active_player.is_some() => {
+            changed = metadata_changed_next, if state.active_player.is_some() => {
+                if matches!(changed, Some(None)) {
+                    return;
+                }
             },
             event = state.enumerator_stream.next() => {
                 match event {
@@ -275,11 +293,14 @@ async fn run(output: &mut futures::channel::mpsc::Sender<MprisUpdate>) {
                         tracing::error!("Error listening for mpris clients: {:?}", err);
                         return;
                     }
-                    None => {}
+                    None => return,
                 }
                 state.update_active_player().await;
             }
-            _ = state.any_player_state_stream.next(), if !state.players.is_empty() => {
+            changed = state.any_player_state_stream.next(), if !state.players.is_empty() => {
+                if changed.is_none() {
+                    return;
+                }
                 state.update_active_player().await;
             },
         }
