@@ -1,12 +1,9 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use cosmic::{
-    iced::stream,
-    iced::{self, Subscription, futures::SinkExt},
-};
-use std::{fmt::Debug, hash::Hash};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use cosmic_gpui::applet::spawn_tokio;
+use futures::{StreamExt, channel::mpsc};
+use std::fmt::Debug;
 use zbus::{Connection, Result};
 
 use self::{power_daemon::PowerDaemonProxy, power_profiles::PowerProfilesProxy};
@@ -66,7 +63,10 @@ pub async fn get_power_profile(daemon: Backend<'_>) -> Result<Power> {
                 "Battery" => Ok(Power::Battery),
                 "Balanced" => Ok(Power::Balanced),
                 "Performance" => Ok(Power::Performance),
-                _ => panic!("Unknown power profile: {power}"),
+                _ => {
+                    tracing::warn!(%power, "unknown power profile");
+                    Ok(Power::Balanced)
+                }
             }
         }
         Backend::PowerProfilesDaemon(ppd) => {
@@ -95,121 +95,67 @@ pub async fn set_power_profile(daemon: Backend<'_>, power: Power) -> Result<()> 
     }
 }
 
-pub fn power_profile_subscription<I: 'static + Hash + Copy + Send + Sync + Debug>(
-    id: I,
-) -> iced::Subscription<PowerProfileUpdate> {
-    Subscription::run_with(id, |_| {
-        stream::channel(50, move |mut output| async move {
-            let mut state = State::Ready;
-
-            loop {
-                state = start_listening(state, &mut output).await;
-            }
-        })
-    })
-}
-
-#[derive(Debug)]
-pub enum State {
-    Ready,
-    Connecting(BackendType, Connection),
-    Waiting(
-        Connection,
-        UnboundedReceiver<PowerProfileRequest>,
-        BackendType,
-    ),
-    Finished,
-}
-
-async fn start_listening(
-    state: State,
-    output: &mut futures::channel::mpsc::Sender<PowerProfileUpdate>,
-) -> State {
-    match state {
-        State::Ready => {
-            // Default to s76 powerdaemon
-            let conn = match Connection::system().await.map_err(|e| e.to_string()) {
-                Ok(conn) => conn,
-                Err(e) => {
-                    _ = output.send(PowerProfileUpdate::Error(e)).await;
-                    return State::Finished;
-                }
-            };
-            State::Connecting(BackendType::default(), conn)
-        }
-        State::Connecting(backend_type, conn) => {
-            let backend = match get_power_backend(&conn, &backend_type)
-                .await
-                .map_err(|e| e.to_string())
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    _ = output.send(PowerProfileUpdate::Error(e)).await;
-                    if let Some(next_type) = backend_type.next() {
-                        return State::Connecting(next_type, conn);
-                    } else {
-                        return State::Finished;
-                    };
-                }
-            };
-            // Successful connection
-            let profile = match get_power_profile(backend).await.map_err(|e| e.to_string()) {
-                Ok(p) => p,
-                Err(e) => {
-                    _ = output.send(PowerProfileUpdate::Error(e)).await;
-                    if let Some(next_type) = backend_type.next() {
-                        return State::Connecting(next_type, conn);
-                    } else {
-                        return State::Finished;
-                    };
-                }
-            };
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            _ = output.send(PowerProfileUpdate::Init(profile, tx)).await;
-            State::Waiting(conn, rx, backend_type)
-        }
-        State::Waiting(conn, mut rx, backend_type) => {
-            let backend = match get_power_backend(&conn, &backend_type)
-                .await
-                .map_err(|e| e.to_string())
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    _ = output.send(PowerProfileUpdate::Error(e)).await;
-                    return State::Connecting(backend_type, conn);
-                }
-            };
-
-            match rx.recv().await {
-                Some(PowerProfileRequest::Get) => {
-                    if let Ok(profile) = get_power_profile(backend).await {
-                        _ = output.send(PowerProfileUpdate::Update { profile }).await;
-                    }
-                    State::Waiting(conn, rx, backend_type)
-                }
-                Some(PowerProfileRequest::Set(profile)) => {
-                    let _ = set_power_profile(backend, profile).await;
-                    _ = output.send(PowerProfileUpdate::Update { profile }).await;
-                    State::Waiting(conn, rx, backend_type)
-                }
-                None => State::Finished,
-            }
-        }
-        State::Finished => iced::futures::future::pending().await,
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub enum PowerProfileRequest {
     Get,
     Set(Power),
 }
 
-#[derive(Debug, Clone)]
-pub enum PowerProfileUpdate {
-    Init(Power, UnboundedSender<PowerProfileRequest>),
-    Update { profile: Power },
-    Error(String),
+/// Follows the power profile, and sets it when asked. The receiver yields the
+/// profile now and after every request.
+pub fn connect() -> (
+    mpsc::UnboundedSender<PowerProfileRequest>,
+    mpsc::UnboundedReceiver<Power>,
+) {
+    let (requests, request_receiver) = mpsc::unbounded();
+    let (profiles, profile_receiver) = mpsc::unbounded();
+    spawn_tokio(async move {
+        if let Err(error) = follow(request_receiver, profiles).await {
+            tracing::error!(%error, "no power profile service");
+        }
+    });
+    (requests, profile_receiver)
+}
+
+/// The first of the two services which answers, and the profile it reports.
+async fn first_backend(conn: &Connection) -> Result<(BackendType, Power)> {
+    let mut backend_type = BackendType::default();
+    loop {
+        let profile = match get_power_backend(conn, &backend_type).await {
+            Ok(backend) => get_power_profile(backend).await,
+            Err(error) => Err(error),
+        };
+        match profile {
+            Ok(profile) => return Ok((backend_type, profile)),
+            Err(error) => backend_type = backend_type.next().ok_or(error)?,
+        }
+    }
+}
+
+async fn follow(
+    mut requests: mpsc::UnboundedReceiver<PowerProfileRequest>,
+    profiles: mpsc::UnboundedSender<Power>,
+) -> Result<()> {
+    let conn = Connection::system().await?;
+    let (backend_type, profile) = first_backend(&conn).await?;
+    profiles.unbounded_send(profile).ok();
+    while let Some(request) = requests.next().await {
+        if let PowerProfileRequest::Set(profile) = request {
+            let backend = get_power_backend(&conn, &backend_type).await?;
+            if let Err(error) = set_power_profile(backend, profile).await {
+                tracing::error!(%error, "could not set the power profile");
+            }
+        }
+        // Read back, so that what is shown is what is in force.
+        let backend = get_power_backend(&conn, &backend_type).await?;
+        match get_power_profile(backend).await {
+            Ok(profile) => {
+                profiles.unbounded_send(profile).ok();
+            }
+            Err(error) => tracing::error!(%error, "could not read the power profile"),
+        }
+    }
+    Ok(())
 }
 
 // check if battery charging thresholds is set

@@ -26,7 +26,10 @@ fn main() -> cosmic::iced::Result {
             cosmic_applet_audio::run();
             Ok(())
         }
-        "cosmic-applet-battery" => cosmic_applet_battery::run(),
+        "cosmic-applet-battery" => {
+            cosmic_applet_battery::run();
+            Ok(())
+        }
         "cosmic-applet-bluetooth" => {
             cosmic_applet_bluetooth::run();
             Ok(())

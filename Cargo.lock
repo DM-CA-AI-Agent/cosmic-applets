@@ -1419,14 +1419,13 @@ dependencies = [
  "anyhow",
  "cosmic-applets-config",
  "cosmic-config",
- "cosmic-launch",
- "cosmic-settings-daemon-subscription",
- "cosmic-settings-upower-subscription",
+ "cosmic-gpui",
+ "cosmic-services",
  "drm 0.14.1",
  "futures",
+ "gpui",
  "i18n-embed",
  "i18n-embed-fl",
- "libcosmic",
  "rust-embed",
  "rustc-hash 2.1.4",
  "serde",
@@ -1938,37 +1937,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "cosmic-settings-daemon-subscription"
-version = "1.12.0"
-source = "git+https://github.com/pop-os/cosmic-settings#5a98461ecf3ec107ed162566a27d607a8b5acb97"
-dependencies = [
- "futures",
- "iced_futures",
- "log",
- "tokio",
- "tokio-stream",
- "zbus 6.6.0",
-]
-
-[[package]]
 name = "cosmic-settings-daemon-zbus"
 version = "1.0.0"
 source = "git+https://github.com/pop-os/dbus-settings-bindings#6ccc9fbf034220f0142bc907a7d7513b49aba0e1"
 dependencies = [
- "zbus 6.6.0",
-]
-
-[[package]]
-name = "cosmic-settings-upower-subscription"
-version = "1.12.0"
-source = "git+https://github.com/pop-os/cosmic-settings#5a98461ecf3ec107ed162566a27d607a8b5acb97"
-dependencies = [
- "futures",
- "iced_futures",
- "log",
- "tokio",
- "tokio-stream",
- "upower-zbus",
  "zbus 6.6.0",
 ]
 
@@ -8824,16 +8796,6 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
-name = "upower-zbus"
-version = "1.0.0"
-source = "git+https://github.com/pop-os/dbus-settings-bindings#6ccc9fbf034220f0142bc907a7d7513b49aba0e1"
-dependencies = [
- "serde",
- "serde_repr",
- "zbus 6.6.0",
-]
 
 [[package]]
 name = "url"
