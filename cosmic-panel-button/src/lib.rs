@@ -1,178 +1,216 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+//! A panel button that starts an application: the launcher, the app library
+//! and the workspaces overview.
+
+use std::{env, fs, path::PathBuf, process::Command};
+
 use config::{CosmicPanelButtonConfig, IndividualConfig, Override};
-use cosmic::desktop::fde::{self, DesktopEntry, get_languages_from_env};
-use cosmic::{
-    Task, app,
-    applet::{
-        Size,
-        cosmic_panel_config::{PanelAnchor, PanelSize},
-    },
-    iced, surface,
-    widget::icon,
-};
 use cosmic_config::{Config, CosmicConfigEntry};
-use std::{env, fs, process::Command};
+use cosmic_gpui::applet::{Applet, PanelSize, Tooltip, autosize};
+use cosmic_gpui::lookup_icon;
+use freedesktop_desktop_entry::{DesktopEntry, default_paths, get_languages_from_env};
+use futures::{StreamExt, channel::mpsc};
+use gpui::{Context, SharedString, Window, div, prelude::*};
 
 mod config;
+
+const APP_ID: &str = "com.system76.CosmicPanelButton";
 
 #[derive(Debug, Clone, Default)]
 struct Desktop {
     name: String,
-    icon: Option<icon::Handle>,
+    icon: Option<String>,
     exec: String,
 }
 
+/// What the button shows: the icon, unless the panel is too thin to tell icons
+/// apart or the user asked for text. Panels on the side only have room for
+/// icons.
+fn shows_icon(applet: &Applet, config: &IndividualConfig) -> bool {
+    !applet.is_horizontal()
+        || match config.force_presentation {
+            Some(Override::Icon) => true,
+            Some(Override::Text) => false,
+            None => matches!(
+                applet.size,
+                PanelSize::S | PanelSize::M | PanelSize::L | PanelSize::XL
+            ),
+        }
+}
+
+/// This panel's settings.
+fn panel_config(config: Option<&Config>, panel_name: &str) -> IndividualConfig {
+    config
+        .and_then(|config| CosmicPanelButtonConfig::get_entry(config).ok())
+        .unwrap_or_default()
+        .configs
+        .remove(panel_name)
+        .unwrap_or_default()
+}
+
 struct Button {
-    core: cosmic::app::Core,
+    applet: Applet,
     desktop: Desktop,
+    icon: Option<PathBuf>,
     config: IndividualConfig,
+    tooltip: Tooltip,
 }
 
-#[derive(Debug, Clone)]
-enum Msg {
-    Press,
-    ConfigUpdated(CosmicPanelButtonConfig),
-    Surface(surface::Action<Msg>),
-}
-
-impl cosmic::Application for Button {
-    type Message = Msg;
-    type Executor = cosmic::SingleThreadExecutor;
-    type Flags = Desktop;
-    const APP_ID: &'static str = "com.system76.CosmicPanelButton";
-
-    fn init(core: cosmic::app::Core, desktop: Desktop) -> (Self, app::Task<Msg>) {
-        let config = Config::new(Self::APP_ID, CosmicPanelButtonConfig::VERSION)
-            .ok()
-            .and_then(|c| CosmicPanelButtonConfig::get_entry(&c).ok())
-            .unwrap_or_default()
-            .configs
-            .get(&core.applet.panel_type.to_string())
-            .cloned()
-            .unwrap_or_default();
-        (
-            Self {
-                core,
-                desktop,
-                config,
-            },
-            Task::none(),
-        )
+impl Button {
+    fn new(applet: Applet, desktop: Desktop, cx: &mut Context<Self>) -> Self {
+        let store = Config::new(APP_ID, CosmicPanelButtonConfig::VERSION)
+            .map_err(|error| tracing::warn!(%error, "no configuration"))
+            .ok();
+        let config = panel_config(store.as_ref(), &applet.panel_name);
+        if let Some(store) = store {
+            Self::follow_config(store, cx);
+        }
+        Self {
+            icon: desktop.icon.as_deref().and_then(lookup_icon),
+            applet,
+            desktop,
+            config,
+            tooltip: Tooltip::default(),
+        }
     }
 
-    fn core(&self) -> &cosmic::app::Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut cosmic::app::Core {
-        &mut self.core
-    }
-
-    fn style(&self) -> Option<iced::theme::Style> {
-        Some(cosmic::applet::style())
-    }
-
-    fn update(&mut self, message: Msg) -> app::Task<Msg> {
-        match message {
-            Msg::Press => {
-                if let Ok(mut child) = Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("exec {}", self.desktop.exec))
-                    .spawn()
-                {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
+    fn follow_config(store: Config, cx: &mut Context<Self>) {
+        let (sender, mut changes) = mpsc::unbounded();
+        let watcher = store.watch(move |_, _| {
+            sender.unbounded_send(()).ok();
+        });
+        let watcher = match watcher {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                tracing::warn!(%error, "not following configuration changes");
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let _watcher = watcher;
+            while changes.next().await.is_some() {
+                let updated = this.update(cx, |this, cx| {
+                    this.config = panel_config(Some(&store), &this.applet.panel_name);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
                 }
             }
-            Msg::ConfigUpdated(conf) => {
-                self.config = conf
-                    .configs
-                    .get(&self.core.applet.panel_type.to_string())
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            Msg::Surface(a) => {
-                return cosmic::task::message(cosmic::Action::Surface(a));
-            }
-        }
-        Task::none()
-    }
-
-    fn view(&self) -> cosmic::Element<'_, Msg> {
-        let applet = &self.core.applet;
-        // currently, panel being anchored to the left or right is a hard
-        // override for icon, later if text is updated to wrap, we may
-        // use Override::Text to override this behavior
-        let side_anchored = matches!(applet.anchor, PanelAnchor::Left | PanelAnchor::Right);
-        let force_icon = matches!(self.config.force_presentation, Some(Override::Icon));
-        let default_icon = self.config.force_presentation.is_none()
-            && matches!(
-                applet.size,
-                Size::PanelSize(PanelSize::S | PanelSize::M | PanelSize::L | PanelSize::XL)
-            );
-
-        let content: cosmic::Element<'_, Msg> = match &self.desktop.icon {
-            Some(icon) if side_anchored || force_icon || default_icon => applet
-                .applet_tooltip::<Msg>(
-                    applet
-                        .icon_button_from_handle(icon.to_owned())
-                        .on_press(Msg::Press),
-                    self.desktop.name.clone(),
-                    false,
-                    Msg::Surface,
-                    None,
-                )
-                .into(),
-            _ => applet
-                .text_button(applet.text(&self.desktop.name), Msg::Press)
-                .into(),
-        };
-
-        applet.autosize_window(content).into()
-    }
-
-    fn subscription(&self) -> iced::Subscription<Self::Message> {
-        self.core.watch_config(Self::APP_ID).map(|u| {
-            for why in u.errors {
-                tracing::error!(why = why.to_string(), "Error watching config");
-            }
-            Msg::ConfigUpdated(u.config)
         })
+        .detach();
+    }
+
+    fn launch(&self) {
+        match Command::new("sh")
+            .arg("-c")
+            .arg(format!("exec {}", self.desktop.exec))
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(error) => tracing::error!(%error, "could not start {}", self.desktop.name),
+        }
     }
 }
 
-pub fn run() -> iced::Result {
-    let id = env::args()
-        .nth(1)
-        .expect("Requires desktop file id as argument.");
-    let filename = format!("{id}.desktop");
-    let mut desktop = None;
-    let locales = get_languages_from_env();
-
-    for mut path in fde::default_paths() {
-        path.push(&filename);
-        if let Ok(bytes) = fs::read_to_string(&path)
-            && let Ok(entry) = DesktopEntry::from_str(&path, &bytes, Some(&locales))
-        {
-            desktop = Some(Desktop {
-                name: entry.name(&locales).map_or_else(
-                    || panic!("Desktop file '{filename}' doesn't have `Name`"),
-                    |x| x.to_string(),
-                ),
-                icon: entry.icon().map(|x| icon::from_name(x).handle()),
-                exec: entry.exec().map_or_else(
-                    || panic!("Desktop file '{filename}' doesn't have `Exec`"),
-                    |x| x.to_string(),
-                ),
-            });
-            break;
-        }
+impl Render for Button {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon = self
+            .icon
+            .clone()
+            .filter(|_| shows_icon(&self.applet, &self.config));
+        let button = match icon {
+            Some(icon) => self
+                .applet
+                .icon_button("button", icon, cx)
+                .w(self.applet.window_size().width)
+                .on_hover(cx.listener(|this, hovered, window, cx| {
+                    let name = SharedString::from(this.desktop.name.clone());
+                    let applet = this.applet.clone();
+                    this.tooltip.hover(*hovered, &applet, name, window, cx);
+                })),
+            None => self
+                .applet
+                .button("button", cx)
+                .px(self.applet.padding().0)
+                .child(self.applet.text(self.desktop.name.clone())),
+        };
+        div()
+            .size_full()
+            .font_family(cosmic_gpui::CosmicTheme::font_family(cx))
+            .child(autosize(button.on_click(cx.listener(|this, _, _, cx| {
+                this.tooltip.hide(cx);
+                this.launch();
+            }))))
     }
-    let desktop = desktop.unwrap_or_else(|| {
-        panic!("Failed to find valid desktop file '{filename}' in search paths")
+}
+
+/// Reads the name, icon and command of the desktop file `id`.
+fn find_desktop(id: &str) -> Option<Desktop> {
+    let filename = format!("{id}.desktop");
+    let locales = get_languages_from_env();
+    default_paths().find_map(|mut path| {
+        path.push(&filename);
+        let text = fs::read_to_string(&path).ok()?;
+        let entry = DesktopEntry::from_str(&path, &text, Some(&locales)).ok()?;
+        Some(Desktop {
+            name: entry.name(&locales)?.into_owned(),
+            icon: entry.icon().map(str::to_owned),
+            exec: entry.exec()?.to_owned(),
+        })
+    })
+}
+
+pub fn run() {
+    let Some(id) = env::args().nth(1) else {
+        tracing::error!("requires a desktop file id as argument");
+        std::process::exit(2);
+    };
+    let Some(desktop) = find_desktop(&id) else {
+        tracing::error!("no usable desktop file '{id}.desktop' with a Name and an Exec");
+        std::process::exit(1);
+    };
+    Applet::from_env().run(APP_ID, move |applet, _, cx| {
+        cx.new(|cx| Button::new(applet, desktop, cx))
     });
-    cosmic::applet::run::<Button>(desktop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn applet(anchor: &str, size: &str) -> Applet {
+        Applet::from_vars(|name| match name {
+            "COSMIC_PANEL_ANCHOR" => Some(anchor.to_owned()),
+            "COSMIC_PANEL_SIZE" => Some(size.to_owned()),
+            _ => None,
+        })
+    }
+
+    fn forced(force_presentation: Option<Override>) -> IndividualConfig {
+        IndividualConfig { force_presentation }
+    }
+
+    #[test]
+    fn icons_by_default_except_on_the_thinnest_panel() {
+        assert!(shows_icon(&applet("Top", "M"), &forced(None)));
+        assert!(!shows_icon(&applet("Top", "XS"), &forced(None)));
+    }
+
+    #[test]
+    fn the_user_can_choose_except_on_a_side_panel() {
+        let text = forced(Some(Override::Text));
+        assert!(!shows_icon(&applet("Bottom", "M"), &text));
+        assert!(shows_icon(&applet("Left", "M"), &text));
+        assert!(shows_icon(
+            &applet("Top", "XS"),
+            &forced(Some(Override::Icon))
+        ));
+    }
 }
