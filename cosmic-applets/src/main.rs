@@ -38,7 +38,10 @@ fn main() -> cosmic::iced::Result {
             cosmic_applet_minimize::run();
             Ok(())
         }
-        "cosmic-applet-network" => cosmic_applet_network::run(),
+        "cosmic-applet-network" => {
+            cosmic_applet_network::run();
+            Ok(())
+        }
         "cosmic-applet-notifications" => {
             cosmic_applet_notifications::run();
             Ok(())
