@@ -28,7 +28,10 @@ fn main() -> cosmic::iced::Result {
         "cosmic-applet-minimize" => cosmic_applet_minimize::run(),
         "cosmic-applet-network" => cosmic_applet_network::run(),
         "cosmic-applet-notifications" => cosmic_applet_notifications::run(),
-        "cosmic-applet-osk" => cosmic_applet_osk::run(),
+        "cosmic-applet-osk" => {
+            cosmic_applet_osk::run();
+            Ok(())
+        }
         "cosmic-applet-power" => {
             cosmic_applet_power::run();
             Ok(())
@@ -42,7 +45,10 @@ fn main() -> cosmic::iced::Result {
             cosmic_applet_time::run();
             Ok(())
         }
-        "cosmic-applet-workspaces" => cosmic_applet_workspaces::run(),
+        "cosmic-applet-workspaces" => {
+            cosmic_applet_workspaces::run();
+            Ok(())
+        }
         "cosmic-applet-input-sources" => {
             cosmic_applet_input_sources::run();
             Ok(())

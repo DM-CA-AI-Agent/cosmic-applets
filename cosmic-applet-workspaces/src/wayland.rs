@@ -16,11 +16,8 @@ use cctk::{
     },
     workspace::{Workspace, WorkspaceHandler, WorkspaceState},
 };
-use futures::{SinkExt, channel::mpsc, executor::block_on};
-use std::os::{
-    fd::{FromRawFd, RawFd},
-    unix::net::UnixStream,
-};
+use futures::channel::mpsc;
+use std::os::unix::net::UnixStream;
 use wayland_client::{
     Connection, QueueHandle,
     globals::registry_queue_init,
@@ -32,89 +29,79 @@ pub enum WorkspaceEvent {
     Activate(ExtWorkspaceHandleV1),
 }
 
-pub fn spawn_workspaces(tx: mpsc::Sender<Vec<Workspace>>) -> SyncSender<WorkspaceEvent> {
+/// Reports the workspaces of the panel's output on `tx`, and takes requests on
+/// the returned channel. `socket` is the panel's privileged one, if it gave one.
+pub fn spawn_workspaces(
+    socket: Option<UnixStream>,
+    tx: mpsc::UnboundedSender<Vec<Workspace>>,
+) -> anyhow::Result<SyncSender<WorkspaceEvent>> {
     let (workspaces_tx, workspaces_rx) = calloop::channel::sync_channel(100);
 
-    let socket = std::env::var("X_PRIVILEGED_WAYLAND_SOCKET")
-        .ok()
-        .and_then(|fd| {
-            fd.parse::<RawFd>()
-                .ok()
-                .map(|fd| unsafe { UnixStream::from_raw_fd(fd) })
-        });
+    let conn = match socket {
+        Some(socket) => Connection::from_socket(socket)?,
+        // `WAYLAND_SOCKET` can only be taken once, and the window needs it.
+        None if std::env::var_os("WAYLAND_SOCKET").is_some() => {
+            anyhow::bail!("the panel gave no socket for workspace protocols")
+        }
+        None => Connection::connect_to_env()?,
+    };
 
-    let conn = if let Some(socket) = socket {
-        Connection::from_socket(socket)
-    } else {
-        Connection::connect_to_env()
-    }
-    .map_err(anyhow::Error::msg);
+    std::thread::spawn(move || {
+        let configured_output = std::env::var("COSMIC_PANEL_OUTPUT")
+            .ok()
+            .unwrap_or_default();
+        let mut event_loop = calloop::EventLoop::<State>::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (globals, event_queue) = registry_queue_init(&conn).unwrap();
+        let qhandle = event_queue.handle();
 
-    if let Ok(conn) = conn {
-        std::thread::spawn(move || {
-            let configured_output = std::env::var("COSMIC_PANEL_OUTPUT")
-                .ok()
-                .unwrap_or_default();
-            let mut event_loop = calloop::EventLoop::<State>::try_new().unwrap();
-            let loop_handle = event_loop.handle();
-            let (globals, event_queue) = registry_queue_init(&conn).unwrap();
-            let qhandle = event_queue.handle();
+        WaylandSource::new(conn, event_queue)
+            .insert(loop_handle)
+            .unwrap();
 
-            WaylandSource::new(conn, event_queue)
-                .insert(loop_handle)
-                .unwrap();
-
-            let registry_state = RegistryState::new(&globals);
-            let mut state = State {
-                // Must be before `WorkspaceState`
-                output_state: OutputState::new(&globals, &qhandle),
-                configured_output,
-                workspace_state: WorkspaceState::new(&registry_state, &qhandle),
-                registry_state,
-                expected_output: None,
-                tx,
-                running: true,
-                have_workspaces: false,
-            };
-            let loop_handle = event_loop.handle();
-            loop_handle
-                .insert_source(workspaces_rx, |e, (), state| match e {
-                    Event::Msg(WorkspaceEvent::Activate(handle)) => {
-                        handle.activate();
-                        if let Ok(workspace_manager) =
-                            state.workspace_state.workspace_manager().get()
-                        {
-                            workspace_manager.commit();
-                        }
+        let registry_state = RegistryState::new(&globals);
+        let mut state = State {
+            // Must be before `WorkspaceState`
+            output_state: OutputState::new(&globals, &qhandle),
+            configured_output,
+            workspace_state: WorkspaceState::new(&registry_state, &qhandle),
+            registry_state,
+            expected_output: None,
+            tx,
+            running: true,
+            have_workspaces: false,
+        };
+        let loop_handle = event_loop.handle();
+        loop_handle
+            .insert_source(workspaces_rx, |e, (), state| match e {
+                Event::Msg(WorkspaceEvent::Activate(handle)) => {
+                    handle.activate();
+                    if let Ok(workspace_manager) = state.workspace_state.workspace_manager().get() {
+                        workspace_manager.commit();
                     }
-                    Event::Closed => {
-                        if let Ok(workspace_manager) =
-                            state.workspace_state.workspace_manager().get()
-                        {
-                            for g in state.workspace_state.workspace_groups() {
-                                g.handle.destroy();
-                            }
-                            workspace_manager.stop();
+                }
+                Event::Closed => {
+                    if let Ok(workspace_manager) = state.workspace_state.workspace_manager().get() {
+                        for g in state.workspace_state.workspace_groups() {
+                            g.handle.destroy();
                         }
+                        workspace_manager.stop();
                     }
-                })
-                .unwrap();
-            while state.running {
-                event_loop.dispatch(None, &mut state).unwrap();
-            }
-        });
-    } else {
-        eprintln!("ENV variable WAYLAND_DISPLAY is missing. Exiting...");
-        std::process::exit(1);
-    }
+                }
+            })
+            .unwrap();
+        while state.running {
+            event_loop.dispatch(None, &mut state).unwrap();
+        }
+    });
 
-    workspaces_tx
+    Ok(workspaces_tx)
 }
 
 #[derive(Debug)]
 pub struct State {
     running: bool,
-    tx: mpsc::Sender<Vec<Workspace>>,
+    tx: mpsc::UnboundedSender<Vec<Workspace>>,
     configured_output: String,
     expected_output: Option<WlOutput>,
     output_state: OutputState,
@@ -164,7 +151,7 @@ impl OutputHandler for State {
         if info.name.as_deref() == Some(&self.configured_output) {
             self.expected_output = Some(output);
             if self.have_workspaces {
-                let _ = block_on(self.tx.send(self.workspace_list()));
+                let _ = self.tx.unbounded_send(self.workspace_list());
             }
         }
     }
@@ -193,7 +180,7 @@ impl WorkspaceHandler for State {
 
     fn done(&mut self) {
         self.have_workspaces = true;
-        let _ = block_on(self.tx.send(self.workspace_list()));
+        let _ = self.tx.unbounded_send(self.workspace_list());
     }
 }
 
