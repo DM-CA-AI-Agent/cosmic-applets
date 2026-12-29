@@ -5,11 +5,11 @@ mod app;
 mod bluetooth;
 mod config;
 mod localize;
+mod view;
 
 use crate::localize::localize;
 
-#[inline]
-pub fn run() -> cosmic::iced::Result {
+pub fn run() {
     localize();
-    app::run()
+    app::run();
 }

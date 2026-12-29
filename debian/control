@@ -14,6 +14,7 @@ Build-Depends:
   libpipewire-0.3-dev,
   libudev-dev,
   libxkbcommon-dev,
+  libfontconfig-dev,
   libwayland-dev,
   libinput-dev,
   just,

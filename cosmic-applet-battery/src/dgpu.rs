@@ -4,17 +4,13 @@
 use std::{
     ffi::{OsStr, OsString},
     fmt::{self, Debug},
-    hash::Hash,
     io,
     os::fd::{AsFd, AsRawFd},
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use cosmic::{
-    iced::stream,
-    iced::{self, Subscription},
-};
+use cosmic_gpui::applet::spawn_tokio;
 use drm::{
     control::{
         Device as ControlDevice,
@@ -22,7 +18,7 @@ use drm::{
     },
     node::DrmNode,
 };
-use futures::{FutureExt, SinkExt};
+use futures::FutureExt;
 use tokio::{
     io::unix::AsyncFd,
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -417,174 +413,157 @@ fn all_gpus<S: AsRef<str>>(seat: S) -> io::Result<Vec<Gpu>> {
     Ok(gpus)
 }
 
-pub fn dgpu_subscription<I: 'static + Hash + Copy + Send + Sync + Debug>(
-    id: I,
-) -> iced::Subscription<GpuUpdate> {
-    Subscription::run_with(id, |_| {
-        stream::channel(50, move |mut output| async move {
-            let mut state = State::Ready;
-
-            loop {
-                state = start_listening(state, &mut output).await;
-            }
-        })
-    })
-}
-
-#[derive(Debug)]
-pub enum State {
-    Ready,
-    Waiting(GpuMonitor, UnboundedReceiver<()>),
-    Finished,
-}
-
 #[derive(Debug)]
 pub enum GpuUpdate {
-    Init(UnboundedSender<()>),
     Off(PathBuf),
     On(PathBuf, String, Option<Vec<Entry>>),
 }
 
-async fn start_listening(
-    state: State,
-    output: &mut futures::channel::mpsc::Sender<GpuUpdate>,
-) -> State {
-    match state {
-        State::Ready => match GpuMonitor::new().await {
-            Some(monitor) => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                if output.send(GpuUpdate::Init(tx)).await.is_err() {
-                    State::Finished
-                } else {
-                    State::Waiting(monitor, rx)
-                }
-            }
-            None => State::Finished,
-        },
-        State::Waiting(mut monitor, mut trigger) => {
-            let select_all = futures::future::select_all(
-                monitor
-                    .gpus
-                    .iter_mut()
-                    .map(|gpu| Box::pin(gpu.interval.tick())),
-            )
-            .map(|(_, i, _)| i);
+/// Watches the discrete GPUs of a laptop. Send `()` to look again now.
+pub fn connect() -> (
+    UnboundedSender<()>,
+    futures::channel::mpsc::UnboundedReceiver<GpuUpdate>,
+) {
+    let (poke, mut trigger) = mpsc::unbounded_channel();
+    let (mut output, updates) = futures::channel::mpsc::unbounded();
+    spawn_tokio(async move {
+        let Some(mut monitor) = GpuMonitor::new().await else {
+            return;
+        };
+        while step(&mut monitor, &mut trigger, &mut output).await {}
+    });
+    (poke, updates)
+}
 
-            tokio::select! {
-                guard = monitor.monitor.readable() => {
-                    if let Ok(mut guard) = guard {
-                        for event in monitor.monitor.get_ref().0.iter() {
-                            match event.event_type() {
-                                // New device
-                                EventType::Add => {
-                                    if let Some(path) = event.devnode() {
-                                        let device = event.device();
-                                        let name = if let Some(parent) = device.parent() {
-                                            let vendor = parent
-                                                .property_value("SWITCHEROO_CONTROL_VENDOR_NAME")
-                                                .or(parent.property_value("ID_VENDOR_FROM_DATABASE"));
-                                            let name = parent
-                                                .property_value("SWITCHEROO_CONTROL_PRODUCT_NAME")
-                                                .or(parent.property_value("ID_MODEL_FROM_DATABASE"));
+/// Handles the next thing to happen. Returns whether to go on.
+async fn step(
+    monitor: &mut GpuMonitor,
+    trigger: &mut UnboundedReceiver<()>,
+    output: &mut futures::channel::mpsc::UnboundedSender<GpuUpdate>,
+) -> bool {
+    let select_all = futures::future::select_all(
+        monitor
+            .gpus
+            .iter_mut()
+            .map(|gpu| Box::pin(gpu.interval.tick())),
+    )
+    .map(|(_, i, _)| i);
 
-                                            if vendor.is_none() && name.is_none() {
-                                                String::from("Unknown GPU")
-                                            } else {
-                                                format!(
-                                                    "{} {}",
-                                                    vendor.map(|s| s.to_string_lossy()).unwrap_or_default(),
-                                                    name.map(|s| s.to_string_lossy()).unwrap_or_default()
-                                                )
-                                            }
+    tokio::select! {
+        guard = monitor.monitor.readable() => {
+            if let Ok(mut guard) = guard {
+                for event in monitor.monitor.get_ref().0.iter() {
+                    match event.event_type() {
+                        // New device
+                        EventType::Add => {
+                            if let Some(path) = event.devnode() {
+                                let device = event.device();
+                                let name = if let Some(parent) = device.parent() {
+                                    let vendor = parent
+                                        .property_value("SWITCHEROO_CONTROL_VENDOR_NAME")
+                                        .or(parent.property_value("ID_VENDOR_FROM_DATABASE"));
+                                    let name = parent
+                                        .property_value("SWITCHEROO_CONTROL_PRODUCT_NAME")
+                                        .or(parent.property_value("ID_MODEL_FROM_DATABASE"));
+
+                                    if vendor.is_none() && name.is_none() {
+                                        String::from("Unknown GPU")
+                                    } else {
+                                        format!(
+                                            "{} {}",
+                                            vendor.map(|s| s.to_string_lossy()).unwrap_or_default(),
+                                            name.map(|s| s.to_string_lossy()).unwrap_or_default()
+                                        )
+                                    }
+                                } else {
+                                    String::from("Unknown GPU")
+                                };
+
+                                let mut device = Some(device);
+                                let driver = loop {
+                                    if let Some(dev) = device {
+                                        if dev.driver().is_some() {
+                                            break dev.driver().map(OsStr::to_os_string);
                                         } else {
-                                            String::from("Unknown GPU")
-                                        };
+                                            device = dev.parent();
+                                        }
+                                    } else {
+                                        break None;
+                                    }
+                                };
 
-                                        let mut device = Some(device);
-                                        let driver = loop {
-                                            if let Some(dev) = device {
-                                                if dev.driver().is_some() {
-                                                    break dev.driver().map(OsStr::to_os_string);
-                                                } else {
-                                                    device = dev.parent();
-                                                }
-                                            } else {
-                                                break None;
-                                            }
-                                        };
-
-                                        let mut interval = time::interval(Duration::from_secs(3));
-                                        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-                                        monitor.gpus.push(Gpu {
-                                            path: path.to_path_buf(),
-                                            name,
-                                            boot_vga: false,
-                                            primary: false,
-                                            enabled: false,
-                                            driver,
-                                            interval,
-                                        });
-                                    }
-                                },
-                                EventType::Change => {
-                                    if let Some(path) = event.devnode()
-                                        && let Some(gpu) = monitor.gpus.iter_mut().find(|gpu| gpu.path == path)
-                                    {
-                                        gpu.interval.reset_immediately();
-                                    }
-                                }
-                                EventType::Remove => {
-                                    if let Some(path) = event.devnode() {
-                                        monitor.gpus.retain(|gpu| gpu.path != path);
-                                    }
-                                }
-                                _ => {},
+                                let mut interval = time::interval(Duration::from_secs(3));
+                                interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+                                monitor.gpus.push(Gpu {
+                                    path: path.to_path_buf(),
+                                    name,
+                                    boot_vga: false,
+                                    primary: false,
+                                    enabled: false,
+                                    driver,
+                                    interval,
+                                });
+                            }
+                        },
+                        EventType::Change => {
+                            if let Some(path) = event.devnode()
+                                && let Some(gpu) = monitor.gpus.iter_mut().find(|gpu| gpu.path == path)
+                            {
+                                gpu.interval.reset_immediately();
                             }
                         }
-
-                        guard.clear_ready_matching(tokio::io::Ready::READABLE);
-                    } else {
-                        return State::Finished;
-                    }
-                }
-                i = select_all => {
-                    let gpu = &mut monitor.gpus[i];
-                    if gpu.path == monitor.primary_gpu {
-                        return State::Waiting(monitor, trigger);
-                    }
-
-                    trace!("Polling gpu {}", gpu.path.display());
-                    let enabled = powered_on(&gpu.path).await;
-
-                    if enabled != gpu.enabled {
-                        let mut new_interval = time::interval(Duration::from_secs(if enabled { 30 } else { 3 }));
-                        new_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-                        gpu.interval = new_interval;
-                        gpu.enabled = enabled;
-                    }
-
-                    if enabled {
-                        let mut list = gpu.connected_outputs().await.unwrap_or_default();
-                        if let Some(mut apps) = gpu.app_list(&[]).await {
-                            apps.retain(|app| app.name != "cosmic-comp" && app.name != "Xwayland");
-                            list.extend(apps);
+                        EventType::Remove => {
+                            if let Some(path) = event.devnode() {
+                                monitor.gpus.retain(|gpu| gpu.path != path);
+                            }
                         }
-                        if output.send(GpuUpdate::On(gpu.path.clone(), gpu.name.clone(), (!list.is_empty()).then_some(list))).await.is_err() {
-                            return State::Finished;
-                        }
-                    } else if output.send(GpuUpdate::Off(gpu.path.clone())).await.is_err() {
-                        return State::Finished;
+                        _ => {},
                     }
                 }
-                _ = trigger.recv() => {
-                    for gpu in &mut monitor.gpus {
-                        gpu.interval.reset_immediately();
-                    }
-                }
-            };
 
-            State::Waiting(monitor, trigger)
+                guard.clear_ready_matching(tokio::io::Ready::READABLE);
+            } else {
+                return false;
+            }
         }
-        State::Finished => iced::futures::future::pending().await,
-    }
+        i = select_all => {
+            let gpu = &mut monitor.gpus[i];
+            if gpu.path == monitor.primary_gpu {
+                return true;
+            }
+
+            trace!("Polling gpu {}", gpu.path.display());
+            let enabled = powered_on(&gpu.path).await;
+
+            if enabled != gpu.enabled {
+                let mut new_interval = time::interval(Duration::from_secs(if enabled { 30 } else { 3 }));
+                new_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+                gpu.interval = new_interval;
+                gpu.enabled = enabled;
+            }
+
+            if enabled {
+                let mut list = gpu.connected_outputs().await.unwrap_or_default();
+                if let Some(mut apps) = gpu.app_list(&[]).await {
+                    apps.retain(|app| app.name != "cosmic-comp" && app.name != "Xwayland");
+                    list.extend(apps);
+                }
+                if output.unbounded_send(GpuUpdate::On(gpu.path.clone(), gpu.name.clone(), (!list.is_empty()).then_some(list))).is_err() {
+                    return false;
+                }
+            } else if output.unbounded_send(GpuUpdate::Off(gpu.path.clone())).is_err() {
+                return false;
+            }
+        }
+        poke = trigger.recv() => {
+            // The applet is gone.
+            if poke.is_none() {
+                return false;
+            }
+            for gpu in &mut monitor.gpus {
+                gpu.interval.reset_immediately();
+            }
+        }
+    };
+    true
 }

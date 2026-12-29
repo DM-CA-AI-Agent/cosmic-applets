@@ -6,11 +6,12 @@ license = "GPL-3.0-only"
 
 [dependencies]
 cosmic-applets-config.workspace = true
-cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
 jiff = "1.0"
 i18n-embed-fl.workspace = true
 i18n-embed.workspace = true
-libcosmic.workspace = true
+cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
+futures.workspace = true
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452" }
 rust-embed.workspace = true
 tokio.workspace = true
 tracing-log.workspace = true

@@ -8,12 +8,13 @@ license = "GPL-3.0-only"
 anyhow.workspace = true
 cosmic-applets-config.workspace = true
 cosmic-config.workspace = true
-cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
+cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
+cosmic-services = { path = "../../cosmic-services" }
 drm = "0.14.1"
 futures.workspace = true
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452" }
 i18n-embed-fl.workspace = true
 i18n-embed.workspace = true
-libcosmic.workspace = true
 rust-embed.workspace = true
 rustc-hash.workspace = true
 tokio.workspace = true
@@ -23,11 +24,3 @@ tracing.workspace = true
 udev = "0.9"
 zbus.workspace = true
 serde.workspace = true
-
-[dependencies.cosmic-settings-upower-subscription]
-git = "https://github.com/pop-os/cosmic-settings"
-# path = "../../cosmic-settings/subscriptions/upower"
-
-[dependencies.cosmic-settings-daemon-subscription]
-git = "https://github.com/pop-os/cosmic-settings"
-# path = "../../cosmic-settings/subscriptions/settings-daemon"

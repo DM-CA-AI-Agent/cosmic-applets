@@ -1,30 +1,22 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use cosmic::{
-    Element, Task, app,
-    applet::{
-        menu_button, padded_control,
-        token::subscription::{TokenRequest, TokenUpdate, activation_token_subscription},
-    },
-    cctk::sctk::reexports::calloop,
-    cosmic_theme::Spacing,
-    iced::{
-        self, Alignment, Length, Subscription,
-        widget::{self, column, row},
-        window,
-    },
-    surface, theme,
-    widget::{button, divider, icon, space, text},
-};
+use std::{future::Future, process::Command};
 
+use cosmic_gpui::applet::{
+    Applet, Popup, autosize, launch, launch_activated, menu_button, menu_divider, popup_container,
+    spawn_tokio,
+};
+use cosmic_gpui::{CosmicTheme, icon, lookup_icon, radius, rgba};
 use cosmic_login1_zbus::{
     manager::ManagerProxy,
     session::{SessionClass, SessionProxy, SessionType},
     user::UserProxy,
 };
+use gpui::{
+    AnyElement, App, Context, ElementId, MouseButton, SharedString, Window, div, prelude::*, px,
+};
 use rustix::process::getuid;
-use tokio::process;
 use zbus::Connection;
 
 pub mod cosmic_session;
@@ -33,17 +25,25 @@ pub mod session_manager;
 
 use crate::{cosmic_session::CosmicSessionProxy, session_manager::SessionManagerProxy};
 
-pub fn run() -> cosmic::iced::Result {
-    localize::localize();
+const APP_ID: &str = "com.system76.CosmicAppletPower";
 
-    cosmic::applet::run::<Power>(())
+pub fn run() {
+    localize::localize();
+    Applet::from_env().run(APP_ID, |applet, _, cx| {
+        cx.new(|_| Power {
+            applet,
+            popup: Popup::default(),
+        })
+    });
 }
 
-struct Power {
-    core: cosmic::app::Core,
-    icon_name: String,
-    popup: Option<window::Id>,
-    token_tx: Option<calloop::channel::Sender<TokenRequest>>,
+/// Makes a D-Bus call, and logs it if the system refuses.
+fn system_call(call: impl Future<Output = zbus::Result<()>> + Send + 'static) {
+    spawn_tokio(async move {
+        if let Err(error) = call.await {
+            tracing::error!(%error, "the system refused the request");
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,255 +56,168 @@ enum PowerAction {
 }
 
 impl PowerAction {
-    fn perform(self) -> iced::Task<cosmic::Action<Message>> {
-        let msg = |m| cosmic::action::app(Message::Zbus(m));
+    /// The argument with which cosmic-osd asks for confirmation first.
+    fn confirmation(self) -> Option<&'static str> {
         match self {
-            PowerAction::Lock => iced::Task::perform(lock(), msg),
-            PowerAction::LogOut => iced::Task::perform(log_out(), msg),
-            PowerAction::Suspend => iced::Task::perform(suspend(), msg),
-            PowerAction::Restart => iced::Task::perform(restart(), msg),
-            PowerAction::Shutdown => iced::Task::perform(shutdown(), msg),
+            PowerAction::LogOut => Some("log-out"),
+            PowerAction::Restart => Some("restart"),
+            PowerAction::Shutdown => Some("shutdown"),
+            PowerAction::Lock | PowerAction::Suspend => None,
         }
     }
-}
 
-#[derive(Debug, Clone)]
-enum Message {
-    Action(PowerAction),
-    TogglePopup,
-    OpenSettings,
-    Zbus(Result<(), zbus::Error>),
-    Closed(window::Id),
-    Token(TokenUpdate),
-    Surface(surface::Action<Message>),
-}
-
-impl cosmic::Application for Power {
-    type Executor = cosmic::SingleThreadExecutor;
-    type Flags = ();
-    type Message = Message;
-    const APP_ID: &'static str = "com.system76.CosmicAppletPower";
-
-    fn core(&self) -> &cosmic::app::Core {
-        &self.core
+    fn perform(self) {
+        match self {
+            PowerAction::Lock => system_call(lock()),
+            PowerAction::LogOut => system_call(log_out()),
+            PowerAction::Suspend => system_call(suspend()),
+            PowerAction::Restart => system_call(restart()),
+            PowerAction::Shutdown => system_call(shutdown()),
+        }
     }
 
-    fn core_mut(&mut self) -> &mut cosmic::app::Core {
-        &mut self.core
+    /// Asks cosmic-osd to confirm, or acts directly where there is nothing to
+    /// confirm or cosmic-osd is missing.
+    fn choose(self) {
+        if let Some(argument) = self.confirmation() {
+            let mut command = Command::new("cosmic-osd");
+            command.arg(argument);
+            if launch(command) {
+                return;
+            }
+        }
+        self.perform();
+    }
+}
+
+struct Power {
+    applet: Applet,
+    popup: Popup,
+}
+
+impl Render for Power {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let button = match lookup_icon("system-shutdown-symbolic") {
+            Some(path) => self.applet.icon_button("button", path, cx),
+            None => self.applet.button("button", cx),
+        };
+        div().size_full().child(autosize(button.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                let applet = this.applet.clone();
+                this.popup
+                    .toggle(&applet, window, cx, |_, cx| cx.new(|_| Menu));
+            }),
+        )))
+    }
+}
+
+/// The contents of the popup.
+struct Menu;
+
+impl Menu {
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = launch_activated(Command::new("cosmic-settings"), window, cx);
+        cx.spawn_in(window, async move |_, cx| {
+            opened.await;
+            cx.update(|window, _| window.remove_window()).ok();
+        })
+        .detach();
     }
 
-    fn init(core: cosmic::app::Core, _flags: ()) -> (Self, app::Task<Self::Message>) {
-        (
-            Self {
-                core,
-                icon_name: "system-shutdown-symbolic".to_string(),
-                token_tx: None,
-                popup: Option::default(),
-            },
-            Task::none(),
+    fn row(
+        &self,
+        action: PowerAction,
+        icon_name: &str,
+        label: String,
+        shortcut: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        menu_button(SharedString::from(label.clone()), cx)
+            .children(text_icon(icon_name, 24.0, cx))
+            .child(label)
+            .child(div().flex_1())
+            .child(shortcut)
+            .on_click(move |_, window, _| {
+                action.choose();
+                window.remove_window();
+            })
+    }
+
+    fn large_button(
+        &self,
+        action: PowerAction,
+        icon_name: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = CosmicTheme::get(cx);
+        let colors = &theme.text_button;
+        let (hover, pressed) = (rgba(colors.hover), rgba(colors.pressed));
+        let radius = radius(theme.radius_s());
+        div()
+            .id(ElementId::from(SharedString::from(icon_name.to_string())))
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .h(px(76.0))
+            .rounded(radius)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
+            .children(text_icon(icon_name, 40.0, cx))
+            .on_click(move |_, window, _| {
+                action.choose();
+                window.remove_window();
+            })
+    }
+}
+
+impl Render for Menu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let space = px(CosmicTheme::get(cx).space_m().into());
+        let settings = menu_button("settings", cx)
+            .child(fl!("settings"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
+        let buttons = div()
+            .flex()
+            .gap(space)
+            .px(space)
+            .child(self.large_button(PowerAction::Suspend, "system-suspend-symbolic", cx))
+            .child(self.large_button(PowerAction::Restart, "system-reboot-symbolic", cx))
+            .child(self.large_button(PowerAction::Shutdown, "system-shutdown-symbolic", cx));
+        popup_container(
+            div()
+                .flex()
+                .flex_col()
+                .child(settings)
+                .child(menu_divider(cx))
+                .child(self.row(
+                    PowerAction::Lock,
+                    "system-lock-screen-symbolic",
+                    fl!("lock-screen"),
+                    fl!("lock-screen-shortcut"),
+                    cx,
+                ))
+                .child(self.row(
+                    PowerAction::LogOut,
+                    "system-log-out-symbolic",
+                    fl!("log-out"),
+                    fl!("log-out-shortcut"),
+                    cx,
+                ))
+                .child(menu_divider(cx))
+                .child(buttons),
+            cx,
         )
     }
-
-    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
-        Some(Message::Closed(id))
-    }
-
-    fn update(&mut self, message: Self::Message) -> app::Task<Self::Message> {
-        match message {
-            Message::TogglePopup => {
-                if let Some(p) = self.popup.take() {
-                    return cosmic::surface::surface_task(cosmic::surface::action::destroy_popup(
-                        p,
-                    ));
-                } else {
-                    return cosmic::surface::surface_task(cosmic::surface::action::app_popup(
-                        |_| Default::default(),
-                        |app: &mut Power| {
-                            let new_id = window::Id::unique();
-                            app.popup.replace(new_id);
-
-                            app.core.applet.get_popup_settings(
-                                app.core.main_window_id().unwrap(),
-                                new_id,
-                                None,
-                                None,
-                                None,
-                            )
-                        },
-                        None,
-                    ));
-                }
-            }
-            Message::OpenSettings => {
-                let exec = "cosmic-settings".to_string();
-                if let Some(tx) = self.token_tx.as_ref() {
-                    let _ = tx.send(TokenRequest {
-                        app_id: Self::APP_ID.to_string(),
-                        exec,
-                    });
-                } else {
-                    tracing::error!("Wayland tx is None");
-                }
-            }
-            Message::Action(action) => match action {
-                PowerAction::LogOut => {
-                    if let Err(err) = process::Command::new("cosmic-osd").arg("log-out").spawn() {
-                        tracing::error!("Failed to spawn cosmic-osd. {err:?}");
-                        return PowerAction::LogOut.perform();
-                    }
-                }
-                PowerAction::Restart => {
-                    if let Err(err) = process::Command::new("cosmic-osd").arg("restart").spawn() {
-                        tracing::error!("Failed to spawn cosmic-osd. {err:?}");
-                        return PowerAction::Restart.perform();
-                    }
-                }
-                PowerAction::Shutdown => {
-                    if let Err(err) = process::Command::new("cosmic-osd").arg("shutdown").spawn() {
-                        tracing::error!("Failed to spawn cosmic-osd. {err:?}");
-                        return PowerAction::Shutdown.perform();
-                    }
-                }
-                a => return a.perform(),
-            },
-            Message::Zbus(result) => {
-                if let Err(e) = result {
-                    eprintln!("cosmic-applet-power ERROR: '{e}'");
-                }
-            }
-            Message::Closed(id) => {
-                if self.popup == Some(id) {
-                    self.popup = None;
-                }
-            }
-            Message::Token(u) => match u {
-                TokenUpdate::Init(tx) => {
-                    self.token_tx = Some(tx);
-                }
-                TokenUpdate::Finished => {
-                    self.token_tx = None;
-                }
-                TokenUpdate::ActivationToken { token, .. } => {
-                    let mut cmd = std::process::Command::new("cosmic-settings");
-                    if let Some(token) = token {
-                        cmd.env("XDG_ACTIVATION_TOKEN", &token);
-                        cmd.env("DESKTOP_STARTUP_ID", &token);
-                    }
-                    tokio::spawn(cosmic_launch::process::spawn(cmd));
-                }
-            },
-            Message::Surface(a) => {
-                return cosmic::task::message(cosmic::Action::Surface(a));
-            }
-        }
-        Task::none()
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        self.core
-            .applet
-            .autosize_window(
-                self.core
-                    .applet
-                    .icon_button(&self.icon_name)
-                    .on_press(Message::TogglePopup),
-            )
-            .into()
-    }
-
-    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
-        let Spacing {
-            space_xxs,
-            space_s,
-            space_m,
-            ..
-        } = theme::active().cosmic().spacing;
-
-        if matches!(self.popup, Some(p) if p == id) {
-            let settings = menu_button(text::body(fl!("settings"))).on_press(Message::OpenSettings);
-
-            let session = column![
-                menu_button(
-                    row![
-                        text_icon("system-lock-screen-symbolic", 24),
-                        text::body(fl!("lock-screen")),
-                        space::horizontal().width(Length::Fill),
-                        text::body(fl!("lock-screen-shortcut")),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(space_xxs)
-                )
-                .on_press(Message::Action(PowerAction::Lock)),
-                menu_button(
-                    row![
-                        text_icon("system-log-out-symbolic", 24),
-                        text::body(fl!("log-out")),
-                        space::horizontal().width(Length::Fill),
-                        text::body(fl!("log-out-shortcut")),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(space_xxs)
-                )
-                .on_press(Message::Action(PowerAction::LogOut)),
-            ];
-
-            let power = row![
-                power_buttons(
-                    "system-suspend-symbolic",
-                    Message::Action(PowerAction::Suspend)
-                ),
-                power_buttons(
-                    "system-reboot-symbolic",
-                    Message::Action(PowerAction::Restart)
-                ),
-                power_buttons(
-                    "system-shutdown-symbolic",
-                    Message::Action(PowerAction::Shutdown)
-                )
-            ]
-            .spacing(space_m)
-            .padding([0, space_m]);
-
-            let content = column![
-                settings,
-                padded_control(divider::horizontal::default()).padding([space_xxs, space_s]),
-                session,
-                padded_control(divider::horizontal::default()).padding([space_xxs, space_s]),
-                power
-            ]
-            .align_x(Alignment::Start)
-            .padding([8, 0]);
-
-            self.core.applet.popup_container(content).into()
-        } else {
-            //panic!("no view for window {}", id.0)
-            widget::text("").into()
-        }
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        activation_token_subscription(0).map(Message::Token)
-    }
-
-    fn style(&self) -> Option<iced::theme::Style> {
-        Some(cosmic::applet::style())
-    }
 }
 
-fn power_buttons(name: &str, on_press: Message) -> button::Button<'_, Message> {
-    button::custom(
-        widget::container(text_icon(name, 40))
-            .width(Length::Fill)
-            .center(Length::Fill),
-    )
-    .on_press(on_press)
-    .width(Length::Fill)
-    .height(Length::Fixed(76.0))
-    .class(theme::Button::Text)
-}
-
-fn text_icon(name: &str, size: u16) -> cosmic::widget::Icon {
-    icon::from_name(name).size(size).symbolic(true).icon()
+/// A symbolic icon in the popup's text color.
+fn text_icon(name: &str, size: f32, cx: &App) -> Option<AnyElement> {
+    let theme = CosmicTheme::get(cx);
+    let color = rgba(theme.background(theme.frosted_applets).on);
+    lookup_icon(name).map(|path| icon(path, px(size), color).into_any_element())
 }
 
 // ### System helpers

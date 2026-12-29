@@ -7,13 +7,12 @@ license = "GPL-3.0-only"
 [dependencies]
 cctk.workspace = true
 cosmic-comp-config = { git = "https://github.com/pop-os/cosmic-comp.git", rev = "5eb5af4" }
-cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
 futures.workspace = true
 i18n-embed-fl.workspace = true
 i18n-embed.workspace = true
-libcosmic.workspace = true
+cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452" }
 rust-embed.workspace = true
-tokio.workspace = true
 tracing-log.workspace = true
 tracing-subscriber.workspace = true
 tracing.workspace = true

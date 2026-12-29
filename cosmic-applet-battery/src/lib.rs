@@ -5,11 +5,16 @@ mod app;
 mod backend;
 mod config;
 mod dgpu;
+mod levels;
 mod localize;
+mod view;
 
 use localize::localize;
 
-pub fn run() -> cosmic::iced::Result {
+pub fn run() {
     localize();
-    app::run()
+    cosmic_gpui::applet::Applet::from_env().run(config::APP_ID, |applet, _, cx| {
+        use gpui::AppContext;
+        cx.new(|cx| app::Battery::new(applet, cx))
+    });
 }

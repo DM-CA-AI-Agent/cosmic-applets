@@ -3,11 +3,11 @@
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn main() -> cosmic::iced::Result {
+fn main() {
     tracing_subscriber::fmt::init();
     let _ = tracing_log::LogTracer::init();
 
-    tracing::info!("Starting workspaces applet with version {VERSION}");
+    tracing::info!("Starting panel button applet with version {VERSION}");
 
-    cosmic_panel_button::run()
+    cosmic_panel_button::run();
 }

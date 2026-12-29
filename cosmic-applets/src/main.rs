@@ -3,12 +3,12 @@
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn main() -> cosmic::iced::Result {
+fn main() {
     tracing_subscriber::fmt().with_env_filter("warn").init();
     let _ = tracing_log::LogTracer::init();
 
     let Some(applet) = std::env::args().next() else {
-        return Ok(());
+        return;
     };
 
     let start = applet.rfind('/').map_or(0, |v| v + 1);
@@ -33,6 +33,6 @@ fn main() -> cosmic::iced::Result {
         "cosmic-applet-workspaces" => cosmic_applet_workspaces::run(),
         "cosmic-applet-input-sources" => cosmic_applet_input_sources::run(),
         "cosmic-panel-button" => cosmic_panel_button::run(),
-        _ => Ok(()),
+        _ => {}
     }
 }

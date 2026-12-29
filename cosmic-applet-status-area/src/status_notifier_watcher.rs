@@ -13,7 +13,7 @@
 //! The daemon runs as long as as there is at least one client still connected. Which it checks
 //! for every `REFRESH_INTERVAL`.
 
-use crate::subscriptions::status_notifier_watcher::server::create_service;
+use crate::server::create_service;
 use crate::unique_names::UniqueNames;
 
 use futures::StreamExt;
@@ -26,12 +26,11 @@ const OBJECT_PATH: &str = "/CosmicStatusNotifierWatcher";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Run daemon
-pub fn run() -> cosmic::iced::Result {
+pub fn run() {
     if let Err(err) = run_inner() {
         eprintln!("Zbus error running status notifier watcher: {}", err);
         std::process::exit(1);
     }
-    Ok(())
 }
 
 /// Register client with daemon

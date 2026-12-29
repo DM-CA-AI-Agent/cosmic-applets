@@ -1,1019 +1,434 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{
-    backend::{
-        Power, PowerProfileRequest, PowerProfileUpdate, get_charging_limit,
-        power_profile_subscription, set_charging_limit, unset_charging_limit,
-    },
-    config,
-    dgpu::{Entry, GpuUpdate, dgpu_subscription},
-    fl,
-};
-use cosmic::{
-    Element, Task, app,
-    applet::{
-        Size,
-        cosmic_panel_config::{PanelAnchor, PanelSize},
-        menu_button, padded_control,
-        token::subscription::{TokenRequest, TokenUpdate, activation_token_subscription},
-    },
-    cctk::sctk::reexports::calloop,
-    cosmic_theme::Spacing,
-    iced::core::{Alignment, Background, Border, Color, Shadow},
-    iced::{
-        Length, Subscription,
-        platform_specific::shell::wayland::commands::popup::destroy_popup,
-        widget::{Column, column, container, row},
-        window,
-    },
-    surface,
-    theme::{self, Button},
-    widget::{button, divider, icon, scrollable, slider, space, text, toggler},
-};
+//! The battery icon in the panel, and what its popup shows.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
 use cosmic_applets_config::battery::BatteryAppletConfig;
-use cosmic_config::{Config, CosmicConfigEntry};
-use cosmic_settings_daemon_subscription as settings_daemon;
-use cosmic_settings_upower_subscription::{
-    device::{DeviceDbusEvent, device_subscription},
-    kbdbacklight::{KeyboardBacklightRequest, KeyboardBacklightUpdate, kbd_backlight_subscription},
-};
-
+use cosmic_gpui::applet::{Applet, PanelAnchor, Popup, autosize, follow_config, launch_activated};
+use cosmic_gpui::{CosmicTheme, icon, lookup_icon, rgba};
+use cosmic_services::brightness::Brightness;
+use cosmic_services::upower::{self, Battery as BatteryReading};
+use futures::{StreamExt, channel::mpsc};
+use gpui::{Context, MouseButton, Window, div, prelude::*, px};
 use rustc_hash::FxHashMap;
-use std::{path::PathBuf, time::Duration};
-use tokio::sync::mpsc::UnboundedSender;
 
-// XXX improve
-// TODO: time to empty varies? needs averaging?
-fn format_duration(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    if secs > 60 {
-        let min = secs / 60;
-        if min > 60 {
-            format!("{}:{:02}", min / 60, min % 60)
-        } else {
-            format!("{}{}", min, fl!("minutes"))
+use crate::backend::{
+    self, Power, PowerProfileRequest, get_charging_limit, set_charging_limit, unset_charging_limit,
+};
+use crate::config::APP_ID;
+use crate::dgpu::{self, Entry, GpuUpdate};
+use crate::levels::{self, Levels, Reading};
+use crate::view::Menu;
+
+/// How long after a slider moved reports of the level are ignored, so that
+/// the echo of an earlier write does not pull the handle back.
+const SETTLE: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub struct Gpu {
+    pub name: String,
+    /// Whether its list of users is unfolded.
+    pub unfolded: bool,
+    pub users: Option<Vec<Entry>>,
+}
+
+/// One backlight.
+#[derive(Default)]
+pub struct Backlight {
+    pub level: Option<i32>,
+    pub max: Option<i32>,
+    moved: Option<Instant>,
+}
+
+impl Backlight {
+    fn report(&mut self, reading: Brightness) {
+        match reading {
+            Brightness::Max(max) => self.max = Some(max),
+            Brightness::Level(level) => {
+                if self.moved.is_none_or(|moved| moved.elapsed() > SETTLE) {
+                    self.level = Some(level);
+                }
+            }
         }
-    } else {
-        format!("{}{}", secs, fl!("seconds"))
+    }
+
+    fn move_to(&mut self, level: i32) {
+        self.level = Some(level);
+        self.moved = Some(Instant::now());
     }
 }
 
-pub fn run() -> cosmic::iced::Result {
-    cosmic::applet::run::<CosmicBatteryApplet>(())
-}
-
-#[derive(Clone, Default)]
-struct GPUData {
-    name: String,
-    toggled: bool,
-    app_list: Option<Vec<Entry>>,
-}
-
-#[derive(Clone, Default)]
-struct CosmicBatteryApplet {
-    core: cosmic::app::Core,
+pub struct Battery {
+    applet: Applet,
+    popup: Popup,
     config: BatteryAppletConfig,
-    icon_name: String,
-    display_icon_name: String,
-    charging_limit: Option<bool>,
-    battery_percent: f64,
-    no_battery: bool,
-    on_battery: bool,
-    gpus: FxHashMap<PathBuf, GPUData>,
-    update_trigger: Option<UnboundedSender<()>>,
-    time_remaining: Duration,
-    max_kbd_brightness: Option<i32>,
-    kbd_brightness: Option<i32>,
-    max_screen_brightness: Option<i32>,
-    screen_brightness: Option<i32>,
-    popup: Option<window::Id>,
-    settings_daemon_sender: Option<UnboundedSender<settings_daemon::Request>>,
-    kbd_sender: Option<UnboundedSender<KeyboardBacklightRequest>>,
-    power_profile: Power,
-    power_profile_sender: Option<UnboundedSender<PowerProfileRequest>>,
-    token_tx: Option<calloop::channel::Sender<TokenRequest>>,
-    zbus_connection: Option<zbus::Connection>,
-    dragging_screen_brightness: bool,
-    dragging_kbd_brightness: bool,
+    /// `None` until UPower answers.
+    pub battery: Option<BatteryReading>,
+    /// `None` where thresholds are not supported.
+    pub charging_limit: Option<bool>,
+    pub screen: Backlight,
+    pub keyboard: Backlight,
+    levels: Levels,
+    pub profile: Power,
+    profiles: mpsc::UnboundedSender<PowerProfileRequest>,
+    pub gpus: FxHashMap<PathBuf, Gpu>,
+    look_at_gpus: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
-impl CosmicBatteryApplet {
-    fn update_battery(&mut self, mut percent: f64, on_battery: bool) {
-        percent = percent.clamp(0.0, 100.0);
-        self.on_battery = on_battery;
-        self.battery_percent = percent;
-        let battery_percent =
-            if self.battery_percent > 95.0 && !self.charging_limit.unwrap_or_default() {
-                100
-            } else if self.battery_percent > 80.0 && !self.charging_limit.unwrap_or_default() {
-                90
-            } else if self.battery_percent > 65.0 {
-                80
-            } else if self.battery_percent > 35.0 {
-                50
-            } else if self.battery_percent > 20.0 {
-                35
-            } else if self.battery_percent > 14.0 {
-                20
-            } else if self.battery_percent > 9.0 {
-                10
-            } else if self.battery_percent > 5.0 {
-                5
-            } else {
-                0
-            };
-        let limited = if self.charging_limit.unwrap_or_default() {
-            "limited-"
-        } else {
-            ""
-        };
-        let charging = if on_battery { "" } else { "charging-" };
-        self.icon_name =
-            format!("cosmic-applet-battery-level-{battery_percent}-{limited}{charging}symbolic",);
-    }
+/// The battery icon for a charge of `percent`.
+pub fn battery_icon_name(percent: f64, on_battery: bool, limited: bool) -> String {
+    let level = match percent {
+        p if p > 95.0 && !limited => 100,
+        p if p > 80.0 && !limited => 90,
+        p if p > 65.0 => 80,
+        p if p > 35.0 => 50,
+        p if p > 20.0 => 35,
+        p if p > 14.0 => 20,
+        p if p > 9.0 => 10,
+        p if p > 5.0 => 5,
+        _ => 0,
+    };
+    let limited = if limited { "limited-" } else { "" };
+    let charging = if on_battery { "" } else { "charging-" };
+    format!("cosmic-applet-battery-level-{level}-{limited}{charging}symbolic")
+}
 
-    fn screen_brightness_percent(&self) -> Option<f64> {
-        let raw = self.screen_brightness? as i64;
-        let max = self.max_screen_brightness?.max(1) as i64;
-        if max <= 20 {
-            // Coarse panels (<=20 brightness levels)
-            let rung = (raw.saturating_add(1)).min(20);
-            Some((5 * rung) as f64 / 100.0)
-        } else {
-            let p = ((raw * 100 + max / 2) / max).clamp(1, 100) as f64;
-            Some(p / 100.0)
-        }
+/// The screen's brightness from 0 to 1, as cosmic-osd and the settings daemon
+/// work it out.
+pub fn screen_fraction(level: i32, max: i32) -> f64 {
+    let (level, max) = (i64::from(level), i64::from(max.max(1)));
+    if max <= 20 {
+        // Coarse panels, with twenty levels or fewer.
+        (5 * (level + 1).min(20)) as f64 / 100.0
+    } else {
+        ((level * 100 + max / 2) / max).clamp(1, 100) as f64 / 100.0
     }
+}
 
-    fn update_display(&mut self) {
-        let screen_brightness = if let Some(percent) = self.screen_brightness_percent() {
-            if percent < 0.011 {
-                "off"
-            } else if percent < 0.333 {
-                "low"
-            } else if percent < 0.666 {
-                "medium"
-            } else {
-                "high"
+/// Moves a slider's `level` onto a step the screen has.
+pub fn snap_screen_level(level: i32, max: i32) -> i32 {
+    if max <= 0 || max > 20 {
+        return level;
+    }
+    let (level, max) = (i64::from(level), i64::from(max));
+    let step = ((level * 20 + max / 2) / max).clamp(0, 20);
+    ((step * max + 10) / 20) as i32
+}
+
+fn brightness_icon_name(fraction: Option<f64>) -> String {
+    let step = match fraction {
+        Some(f) if f < 0.011 => "off",
+        Some(f) if f < 0.333 => "low",
+        Some(f) if f < 0.666 => "medium",
+        Some(_) => "high",
+        None => "off",
+    };
+    format!("cosmic-applet-battery-display-brightness-{step}-symbolic")
+}
+
+impl Battery {
+    pub fn new(applet: Applet, cx: &mut Context<Self>) -> Self {
+        let mut batteries = Box::pin(upower::battery());
+        let (battery_sender, mut battery_receiver) = mpsc::unbounded();
+        cosmic_gpui::applet::spawn_tokio(async move {
+            while let Some(reading) = batteries.next().await {
+                if battery_sender.unbounded_send(reading).is_err() {
+                    break;
+                }
             }
-        } else {
-            "off"
-        };
-
-        self.display_icon_name =
-            format!("cosmic-applet-battery-display-brightness-{screen_brightness}-symbolic",);
-    }
-
-    fn set_charging_limit(&mut self, limit: bool) {
-        self.charging_limit = Some(limit);
-        self.update_battery(self.battery_percent, self.on_battery);
-    }
-
-    fn panel_icon_name(&self) -> &str {
-        if self.no_battery {
-            if self.screen_brightness.is_some() {
-                self.display_icon_name.as_str()
-            } else if self.kbd_brightness.is_some()
-                && self.max_kbd_brightness.is_some_and(|max| max > 0)
-            {
-                "keyboard-brightness-symbolic"
-            } else {
-                "plugged-into-power-symbolic"
-            }
-        } else {
-            self.icon_name.as_str()
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum Message {
-    TogglePopup,
-    CloseRequested(window::Id),
-    SetKbdBrightness(i32),
-    ReleaseKbdBrightness,
-    SetScreenBrightness(i32),
-    SetKbdBrightnessDebounced,
-    SetScreenBrightnessDebounced,
-    ReleaseScreenBrightness,
-    InitChargingLimit(Option<bool>),
-    SetChargingLimit(bool),
-    KeyboardBacklight(KeyboardBacklightUpdate),
-    UpowerDevice(DeviceDbusEvent),
-    GpuInit(UnboundedSender<()>),
-    GpuOn(PathBuf, String, Option<Vec<Entry>>),
-    GpuOff(PathBuf),
-    ToggleGpuApps(PathBuf),
-    Errored(String),
-    InitProfile(UnboundedSender<PowerProfileRequest>, Power),
-    Profile(Power),
-    SelectProfile(Power),
-    ConfigChanged(BatteryAppletConfig),
-    Token(TokenUpdate),
-    OpenSettings,
-    SettingsDaemon(settings_daemon::Event),
-    ZbusConnection(zbus::Result<zbus::Connection>),
-    Surface(surface::Action<Message>),
-}
-
-impl cosmic::Application for CosmicBatteryApplet {
-    type Message = Message;
-    type Executor = cosmic::SingleThreadExecutor;
-    type Flags = ();
-    const APP_ID: &'static str = config::APP_ID;
-
-    fn init(core: cosmic::app::Core, _flags: Self::Flags) -> (Self, app::Task<Self::Message>) {
-        let config = Config::new(Self::APP_ID, BatteryAppletConfig::VERSION)
-            .ok()
-            .and_then(|c| BatteryAppletConfig::get_entry(&c).ok())
-            .unwrap_or_default();
-
-        let zbus_session_cmd = Task::perform(zbus::Connection::session(), |res| {
-            cosmic::Action::App(Message::ZbusConnection(res))
         });
-        let init_charging_limit_cmd = Task::perform(get_charging_limit(), |limit| {
-            cosmic::Action::App(Message::InitChargingLimit(limit.ok()))
+        cx.spawn(async move |this, cx| {
+            while let Some(reading) = battery_receiver.next().await {
+                let applied = this.update(cx, |this, cx| {
+                    this.battery = Some(reading);
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let (levels, mut readings) = levels::connect();
+        cx.spawn(async move |this, cx| {
+            while let Some(reading) = readings.next().await {
+                let applied = this.update(cx, |this, cx| {
+                    match reading {
+                        Reading::Screen(reading) => this.screen.report(reading),
+                        Reading::Keyboard(reading) => this.keyboard.report(reading),
+                    }
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let (profiles, mut profile_receiver) = backend::connect();
+        cx.spawn(async move |this, cx| {
+            while let Some(profile) = profile_receiver.next().await {
+                let applied = this.update(cx, |this, cx| {
+                    this.profile = profile;
+                    // A profile can change the keyboard's backlight.
+                    this.levels.read_keyboard.send(()).ok();
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let (look_at_gpus, mut gpu_updates) = dgpu::connect();
+        cx.spawn(async move |this, cx| {
+            while let Some(update) = gpu_updates.next().await {
+                let applied = this.update(cx, |this, cx| {
+                    match update {
+                        GpuUpdate::On(path, name, users) => {
+                            let gpu = this.gpus.entry(path).or_default();
+                            gpu.name = name;
+                            gpu.users = users;
+                        }
+                        GpuUpdate::Off(path) => {
+                            this.gpus.remove(&path);
+                        }
+                    }
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let config = follow_config(APP_ID, cx, |this: &mut Self, config, cx| {
+            this.config = config;
+            cx.notify();
         });
-        (
-            Self {
-                core,
-                config,
-                icon_name: "battery-symbolic".to_string(),
-                display_icon_name: "display-brightness-symbolic".to_string(),
-                token_tx: None,
-
-                ..Default::default()
-            },
-            Task::batch([zbus_session_cmd, init_charging_limit_cmd]),
-        )
+        let this = Self {
+            applet,
+            popup: Popup::default(),
+            config,
+            battery: None,
+            charging_limit: None,
+            screen: Backlight::default(),
+            keyboard: Backlight::default(),
+            levels,
+            profile: Power::default(),
+            profiles,
+            gpus: FxHashMap::default(),
+            look_at_gpus,
+        };
+        this.read_charging_limit(cx);
+        this
     }
 
-    fn core(&self) -> &cosmic::app::Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut cosmic::app::Core {
-        &mut self.core
-    }
-
-    fn update(&mut self, message: Self::Message) -> app::Task<Self::Message> {
-        match message {
-            Message::SetKbdBrightness(brightness) => {
-                self.kbd_brightness = Some(brightness);
-
-                if !self.dragging_kbd_brightness {
-                    self.dragging_kbd_brightness = true;
-                    return cosmic::task::message(Message::SetKbdBrightnessDebounced);
-                }
-            }
-            // Matching brightness calculation logic from cosmic-osd and cosmic-settings-daemon
-            Message::SetScreenBrightness(brightness) => {
-                let snapped = if let Some(max) = self.max_screen_brightness {
-                    if max > 0 && max <= 20 {
-                        // Coarse: map raw→k by round, then back to raw setpoint round(k*max/20)
-                        let k = ((brightness as i64 * 20 + (max as i64) / 2) / (max as i64))
-                            .clamp(0, 20);
-                        (((k * (max as i64)) + 10) / 20) as i32
-                    } else {
-                        brightness
-                    }
-                } else {
-                    brightness
-                };
-                self.screen_brightness = Some(snapped);
-                if !self.dragging_screen_brightness {
-                    self.dragging_screen_brightness = true;
-                    self.update_display();
-                    return cosmic::task::message(Message::SetScreenBrightnessDebounced);
-                }
-            }
-            Message::SetKbdBrightnessDebounced => {
-                if !self.dragging_kbd_brightness {
-                    return Task::none();
-                }
-                if let Some(tx) = &self.kbd_sender
-                    && let Some(b) = self.kbd_brightness
-                {
-                    let _ = tx.send(KeyboardBacklightRequest::Set(b));
-                }
-                return cosmic::iced::Task::perform(
-                    tokio::time::sleep(Duration::from_millis(200)),
-                    |()| cosmic::Action::App(Message::SetKbdBrightnessDebounced),
-                );
-            }
-            Message::SetScreenBrightnessDebounced => {
-                if !self.dragging_screen_brightness {
-                    return Task::none();
-                }
-
-                if let Some(tx) = &self.settings_daemon_sender
-                    && let Some(b) = self.screen_brightness
-                {
-                    let _ = tx.send(settings_daemon::Request::SetDisplayBrightness(b));
-                }
-                return cosmic::iced::Task::perform(
-                    tokio::time::sleep(Duration::from_millis(200)),
-                    |()| cosmic::Action::App(Message::SetScreenBrightnessDebounced),
-                );
-            }
-            Message::ReleaseKbdBrightness => {
-                self.dragging_kbd_brightness = false;
-                if let Some(tx) = &self.kbd_sender
-                    && let Some(b) = self.kbd_brightness
-                {
-                    let _ = tx.send(KeyboardBacklightRequest::Set(b));
-                }
-            }
-            Message::ReleaseScreenBrightness => {
-                self.dragging_screen_brightness = false;
-
-                self.update_display();
-                if let Some(tx) = &self.settings_daemon_sender
-                    && let Some(b) = self.screen_brightness
-                {
-                    let _ = tx.send(settings_daemon::Request::SetDisplayBrightness(b));
-                }
-            }
-            Message::InitChargingLimit(enable) => {
-                if let Some(enable) = enable {
-                    self.set_charging_limit(enable);
-                }
-            }
-            Message::SetChargingLimit(enable) => {
-                self.set_charging_limit(enable);
-
-                if enable {
-                    return cosmic::iced::Task::perform(set_charging_limit(), |_| {
-                        cosmic::Action::None
-                    });
-                } else {
-                    return cosmic::iced::Task::perform(unset_charging_limit(), |_| {
-                        cosmic::Action::None
-                    });
-                }
-            }
-            Message::Errored(why) => {
-                tracing::error!("{}", why);
-            }
-            Message::TogglePopup => {
-                self.dragging_kbd_brightness = false;
-                self.dragging_screen_brightness = false;
-
-                if let Some(p) = self.popup.take() {
-                    return destroy_popup(p);
-                } else {
-                    if let Some(tx) = &self.kbd_sender {
-                        let _ = tx.send(KeyboardBacklightRequest::Get);
-                    }
-
-                    if let Some(tx) = self.power_profile_sender.as_ref() {
-                        let _ = tx.send(PowerProfileRequest::Get);
-                    }
-                    if let Some(tx) = self.update_trigger.as_ref() {
-                        let _ = tx.send(());
-                    }
-                    let mut tasks = vec![cosmic::surface::surface_task(
-                        cosmic::surface::action::app_popup(
-                            |_| Default::default(),
-                            |app: &mut Self| {
-                                let new_id = window::Id::unique();
-                                app.popup.replace(new_id);
-
-                                app.core.applet.get_popup_settings(
-                                    app.core.main_window_id().unwrap(),
-                                    new_id,
-                                    Some((1, 1)),
-                                    None,
-                                    None,
-                                )
-                            },
-                            None,
-                        ),
-                    )];
-                    if let Some(tx) = &self.settings_daemon_sender {
-                        let _ = tx.send(settings_daemon::Request::GetDisplayBrightness);
-                        let _ = tx.send(settings_daemon::Request::GetMaxDisplayBrightness);
-                    }
-                    // Try again every time a popup is opened
-                    if self.charging_limit.is_none() {
-                        tasks.push(Task::perform(get_charging_limit(), |limit| {
-                            cosmic::Action::App(Message::InitChargingLimit(limit.ok()))
-                        }));
-                    }
-                    return Task::batch(tasks);
-                }
-            }
-            Message::UpowerDevice(event) => match event {
-                DeviceDbusEvent::Update {
-                    on_battery,
-                    percent,
-                    time_to_empty,
-                } => {
-                    self.no_battery = false;
-                    self.update_battery(percent, on_battery);
-                    self.time_remaining = Duration::from_secs(time_to_empty as u64);
-                }
-                DeviceDbusEvent::NoBattery => {
-                    self.no_battery = true;
-                }
-            },
-            Message::KeyboardBacklight(event) => match event {
-                KeyboardBacklightUpdate::Sender(tx) => {
-                    self.kbd_sender = Some(tx);
-                }
-                KeyboardBacklightUpdate::MaxBrightness(max_brightness) => {
-                    self.max_kbd_brightness = Some(max_brightness);
-                }
-                KeyboardBacklightUpdate::Brightness(brightness) => {
-                    if !self.dragging_kbd_brightness {
-                        self.kbd_brightness = Some(brightness);
-                    }
-                }
-            },
-            Message::InitProfile(tx, profile) => {
-                self.power_profile_sender.replace(tx);
-                self.power_profile = profile;
-            }
-            Message::Profile(profile) => {
-                self.power_profile = profile;
-                if let Some(tx) = &self.kbd_sender {
-                    let _ = tx.send(KeyboardBacklightRequest::Get);
-                }
-            }
-            Message::SelectProfile(profile) => {
-                if let Some(tx) = self.power_profile_sender.as_ref() {
-                    let _ = tx.send(PowerProfileRequest::Set(profile));
-                }
-            }
-            Message::CloseRequested(id) => {
-                self.dragging_kbd_brightness = false;
-                self.dragging_screen_brightness = false;
-                if Some(id) == self.popup {
-                    self.popup = None;
-                }
-            }
-            Message::ConfigChanged(config) => {
-                self.config = config;
-            }
-            Message::OpenSettings => {
-                let exec = "cosmic-settings power".to_string();
-                if let Some(tx) = self.token_tx.as_ref() {
-                    let _ = tx.send(TokenRequest {
-                        app_id: Self::APP_ID.to_string(),
-                        exec,
-                    });
-                } else {
-                    tracing::error!("Wayland tx is None");
-                }
-            }
-            Message::Token(u) => match u {
-                TokenUpdate::Init(tx) => {
-                    self.token_tx = Some(tx);
-                }
-                TokenUpdate::Finished => {
-                    self.token_tx = None;
-                }
-                TokenUpdate::ActivationToken { token, .. } => {
-                    let Some(conn) = self.zbus_connection.clone() else {
-                        return Task::none();
-                    };
-
-                    let mut env_vars = Vec::new();
-                    if let Some(token) = token {
-                        env_vars.push(("XDG_ACTIVATION_TOKEN".into(), token.clone()));
-                        env_vars.push(("DESKTOP_STARTUP_ID".into(), token));
-                    }
-
-                    let command = cosmic_launch::CustomExecutable::new(
-                        "com.system76.CosmicSettings".into(),
-                        "cosmic-settings power".into(),
-                    );
-
-                    tokio::spawn(async move {
-                        _ = cosmic_launch::spawn(
-                            &conn,
-                            &command,
-                            None,
-                            &[],
-                            None,
-                            env_vars,
-                            &[] as &[String],
-                        )
-                        .await;
-                    });
-                }
-            },
-            Message::GpuInit(tx) => {
-                self.update_trigger = Some(tx);
-            }
-            Message::GpuOn(path, name, app_list) => {
-                let toggled = self.gpus.get(&path).is_some_and(|data| data.toggled);
-                self.gpus.insert(
-                    path,
-                    GPUData {
-                        name,
-                        toggled,
-                        app_list,
-                    },
-                );
-            }
-            Message::GpuOff(path) => {
-                self.gpus.remove(&path);
-            }
-            Message::ToggleGpuApps(path) => {
-                if let Some(data) = self.gpus.get_mut(&path) {
-                    data.toggled = !data.toggled;
-                }
-            }
-            Message::ZbusConnection(Err(err)) => {
-                tracing::error!("Failed to connect to session dbus: {}", err);
-            }
-            Message::ZbusConnection(Ok(conn)) => {
-                self.zbus_connection = Some(conn);
-            }
-            Message::SettingsDaemon(event) => match event {
-                settings_daemon::Event::Sender(tx) => {
-                    self.settings_daemon_sender = Some(tx);
-                }
-                settings_daemon::Event::MaxDisplayBrightness(max_brightness) => {
-                    self.max_screen_brightness = Some(max_brightness);
-                }
-                settings_daemon::Event::DisplayBrightness(brightness) => {
-                    if !self.dragging_screen_brightness {
-                        self.screen_brightness = Some(brightness);
-                    }
-                }
-            },
-            Message::Surface(a) => {
-                return cosmic::task::message(cosmic::Action::Surface(a));
-            }
-        }
-        Task::none()
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        let is_horizontal = match self.core.applet.anchor {
-            PanelAnchor::Top | PanelAnchor::Bottom => true,
-            PanelAnchor::Left | PanelAnchor::Right => false,
-        };
-
-        let suggested_size = self.core.applet.suggested_size(true);
-        let applet_padding = self.core.applet.suggested_padding(true);
-
-        let mut children = vec![
-            icon::from_name(self.panel_icon_name())
-                .size(suggested_size.0)
-                .into(),
-        ];
-
-        if self.config.show_percentage && !self.no_battery {
-            let text = format!("{:.0}%", self.battery_percent);
-
-            let t = if is_horizontal {
-                self.core.applet.text(text)
-            } else {
-                match &self.core.applet.size {
-                    Size::Hardcoded(_) => text::text(text),
-                    Size::PanelSize(PanelSize::XS) => text::caption(text),
-                    Size::PanelSize(PanelSize::S) => text::body(text),
-                    Size::PanelSize(PanelSize::M) => text::title4(text),
-                    Size::PanelSize(PanelSize::L) => text::title3(text),
-                    _ => text::title2(text),
-                }
-                .width(Length::Fixed(suggested_size.0 as f32))
-            };
-
-            children.push(
-                t.font(cosmic::font::default())
-                    .height(Length::Fixed(suggested_size.1 as f32))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .into(),
-            );
-        }
-
-        let btn_content: Element<_> = if is_horizontal {
-            row(children)
-                .spacing(applet_padding.1)
-                .align_y(Alignment::Center)
-                .into()
-        } else {
-            column(children)
-                .spacing(applet_padding.1)
-                .align_x(Alignment::Center)
-                .into()
-        };
-
-        let (horizontal_padding, vertical_padding) = if is_horizontal {
-            (applet_padding.0, applet_padding.1)
-        } else {
-            (applet_padding.1, applet_padding.0)
-        };
-
-        let btn: Element<'_, Message> = button::custom(btn_content)
-            .on_press(Message::TogglePopup)
-            .class(Button::AppletIcon)
-            .padding([vertical_padding, horizontal_padding])
-            .into();
-
-        let content = if self.gpus.is_empty() {
-            btn
-        } else {
-            let dot = container(space::vertical().height(Length::Fixed(0.0)))
-                .padding(2.0)
-                .class(cosmic::style::Container::Custom(Box::new(|theme| {
-                    container::Style {
-                        text_color: Some(Color::TRANSPARENT),
-                        background: Some(Background::Color(theme.cosmic().accent_color().into())),
-                        border: Border {
-                            radius: 2.0.into(),
-                            width: 0.0,
-                            color: Color::TRANSPARENT,
-                        },
-                        shadow: Shadow::default(),
-                        icon_color: Some(Color::TRANSPARENT),
-                        snap: true,
-                    }
-                })));
-            let (dot_align_x, dot_align_y) = match self.core.applet.anchor {
-                PanelAnchor::Left => (Alignment::Start, Alignment::Center),
-                PanelAnchor::Right => (Alignment::End, Alignment::Center),
-                PanelAnchor::Top => (Alignment::Center, Alignment::Start),
-                PanelAnchor::Bottom => (Alignment::Center, Alignment::End),
-            };
-
-            cosmic::iced::widget::stack![
-                btn,
-                container(dot)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_y(dot_align_y)
-                    .align_x(dot_align_x)
-                    .padding(2.0)
-            ]
-            .into()
-        };
-
-        self.core.applet.autosize_window(content).into()
-    }
-
-    fn view_window(&self, _id: window::Id) -> Element<'_, Message> {
-        let Spacing {
-            space_xxs, space_s, ..
-        } = theme::active().cosmic().spacing;
-
-        let name = text::body(fl!("battery"));
-        let description = text::caption(
-            if !self.on_battery || self.time_remaining == Duration::from_secs(0u64) {
-                format!("{:.0}%", self.battery_percent)
-            } else {
-                format!(
-                    "{} {} ({:.0}%)",
-                    format_duration(self.time_remaining),
-                    fl!("until-empty"),
-                    self.battery_percent
-                )
-            },
-        );
-
-        let mut content: Vec<Element<'_, Message>> = if self.no_battery {
-            Vec::new()
-        } else {
-            vec![
-                padded_control(
-                    row![
-                        icon::from_name(&*self.icon_name).size(24).symbolic(true),
-                        column![name, description]
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .into(),
-                padded_control(divider::horizontal::default())
-                    .padding([space_xxs, space_s])
-                    .into(),
-            ]
-        };
-        content.extend([
-            menu_button(
-                row![
-                    column![
-                        text::body(fl!("battery")),
-                        text::caption(fl!("battery-desc"))
-                    ]
-                    .width(Length::Fill),
-                    if matches!(self.power_profile, Power::Battery) {
-                        container(
-                            icon::from_name("emblem-ok-symbolic")
-                                .size(12)
-                                .symbolic(true),
-                        )
-                    } else {
-                        container(space::horizontal().width(1.0))
-                    }
-                ]
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::SelectProfile(Power::Battery))
-            .into(),
-            menu_button(
-                row![
-                    column![
-                        text::body(fl!("balanced")),
-                        text::caption(fl!("balanced-desc"))
-                    ]
-                    .width(Length::Fill),
-                    if matches!(self.power_profile, Power::Balanced) {
-                        container(
-                            icon::from_name("emblem-ok-symbolic")
-                                .size(12)
-                                .symbolic(true),
-                        )
-                    } else {
-                        container(space::horizontal().width(1.0))
-                    }
-                ]
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::SelectProfile(Power::Balanced))
-            .into(),
-            menu_button(
-                row![
-                    column![
-                        text::body(fl!("performance")),
-                        text::caption(fl!("performance-desc"))
-                    ]
-                    .width(Length::Fill),
-                    if matches!(self.power_profile, Power::Performance) {
-                        container(
-                            icon::from_name("emblem-ok-symbolic")
-                                .size(12)
-                                .symbolic(true),
-                        )
-                    } else {
-                        container(space::horizontal().width(1.0))
-                    }
-                ]
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::SelectProfile(Power::Performance))
-            .into(),
-            padded_control(divider::horizontal::default())
-                .padding([space_xxs, space_s])
-                .into(),
-        ]);
-
-        if let Some(charging_limit) = self.charging_limit
-            && !self.no_battery
-        {
-            content.push(
-                padded_control(
-                    toggler(charging_limit)
-                        .on_toggle(Message::SetChargingLimit)
-                        .label(fl!("max-charge"))
-                        .text_size(14)
-                        .width(Length::Fill),
-                )
-                .into(),
-            );
-            content.push(
-                padded_control(divider::horizontal::default())
-                    .padding([space_xxs, space_s])
-                    .into(),
-            );
-        }
-
-        if let Some(max_screen_brightness) = self.max_screen_brightness
-            && let Some(screen_brightness) = self.screen_brightness
-        {
-            content.push(
-                padded_control(
-                    row![
-                        icon::from_name(self.display_icon_name.as_str())
-                            .size(24)
-                            .symbolic(true),
-                        slider(
-                            0..=max_screen_brightness,
-                            screen_brightness,
-                            Message::SetScreenBrightness
-                        )
-                        .on_release(Message::ReleaseScreenBrightness),
-                        container(
-                            text(format!(
-                                "{:.0}%",
-                                self.screen_brightness_percent().unwrap_or(0.) * 100.
-                            ))
-                            .size(16)
-                        )
-                        .width(Length::Fixed(40.0))
-                        .align_x(Alignment::End)
-                    ]
-                    .spacing(12),
-                )
-                .into(),
-            );
-        }
-
-        if let Some(max_kbd_brightness) = self.max_kbd_brightness.filter(|&max| max > 0)
-            && let Some(kbd_brightness) = self.kbd_brightness
-        {
-            content.push(
-                padded_control(
-                    row![
-                        icon::from_name("keyboard-brightness-symbolic")
-                            .size(24)
-                            .symbolic(true),
-                        slider(
-                            0..=max_kbd_brightness,
-                            kbd_brightness,
-                            Message::SetKbdBrightness
-                        )
-                        .on_release(Message::ReleaseKbdBrightness),
-                        container(
-                            text(format!(
-                                "{:.0}%",
-                                100. * kbd_brightness as f64 / max_kbd_brightness as f64
-                            ))
-                            .size(16)
-                        )
-                        .width(Length::Fixed(40.0))
-                        .align_x(Alignment::End)
-                    ]
-                    .spacing(12),
-                )
-                .into(),
-            );
-        }
-
-        content.push(
-            padded_control(divider::horizontal::default())
-                .padding([space_xxs, space_s])
-                .into(),
-        );
-
-        if !self.gpus.is_empty() {
-            content.push(
-                padded_control(
-                    row![
-                        text(fl!("dgpu-running"))
-                            .size(16)
-                            .width(Length::Fill)
-                            .align_x(Alignment::Start),
-                        container(
-                            space::vertical()
-                                .width(Length::Fixed(0.0))
-                                .height(Length::Fixed(0.0))
-                        )
-                        .padding(4)
-                        .class(cosmic::style::Container::Custom(Box::new(|theme| {
-                            container::Style {
-                                text_color: Some(Color::TRANSPARENT),
-                                background: Some(Background::Color(
-                                    theme.cosmic().accent_color().into(),
-                                )),
-                                border: Border {
-                                    radius: 4.0.into(),
-                                    width: 0.0,
-                                    color: Color::TRANSPARENT,
-                                },
-                                shadow: Shadow::default(),
-                                icon_color: Some(Color::TRANSPARENT),
-                                snap: true,
-                            }
-                        },))),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .into(),
-            );
-            content.push(
-                padded_control(divider::horizontal::default())
-                    .padding([space_xxs, space_s])
-                    .into(),
-            );
-        }
-
-        for (key, gpu) in &self.gpus {
-            if gpu.app_list.is_none() {
-                continue;
-            }
-
-            content.push(
-                menu_button(
-                    row![
-                        text::body(fl!(
-                            "dgpu-applications",
-                            gpu_name = format!("\"{}\"", gpu.name.trim())
-                        ))
-                        .width(Length::Fill)
-                        .align_y(Alignment::Center),
-                        container(
-                            icon::from_name(if gpu.toggled {
-                                "go-down-symbolic"
-                            } else {
-                                "go-up-symbolic"
-                            })
-                            .size(14)
-                            .symbolic(true)
-                        )
-                        .center(Length::Fixed(24.0)),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::ToggleGpuApps(key.clone()))
-                .into(),
-            );
-
-            if gpu.toggled
-                && !self.core.applet.suggested_bounds.as_ref().is_some_and(|c| {
-                    let suggested_size = self.core.applet.suggested_size(true);
-                    let padding = self.core.applet.suggested_padding(true).1;
-                    let w = suggested_size.0 + 2 * padding;
-                    let h = suggested_size.1 + 2 * padding;
-                    // if we have a configure for width and height, we're in a overflow popup
-                    // TODO... we don't exactly have a good way of knowing, unless the size is equal to a suggested size maybe?
-                    c.width as u32 == w as u32 && c.height as u32 == h as u32
+    fn read_charging_limit(&self, cx: &mut Context<Self>) {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        cosmic_gpui::applet::spawn_tokio(async move {
+            sender.send(get_charging_limit().await.ok()).ok();
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(limit)) = receiver.await {
+                this.update(cx, |this, cx| {
+                    this.charging_limit = Some(limit);
+                    cx.notify();
                 })
-            {
-                let app_list = gpu.app_list.as_ref().unwrap();
-                let mut list_apps = Vec::with_capacity(app_list.len());
-                for app in app_list {
-                    list_apps.push(
-                        padded_control(
-                            row![
-                                if let Some(icon) = &app.icon {
-                                    container(icon::from_name(&**icon).size(12).symbolic(true))
-                                } else {
-                                    container(space::horizontal().width(12.0))
-                                },
-                                column![text::body(&app.name), text::caption(&app.secondary)]
-                                    .width(Length::Fill),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        )
-                        .into(),
-                    );
-                }
-                content.push(
-                    scrollable(Column::with_children(list_apps))
-                        .height(Length::Fixed(300.0))
-                        .into(),
-                );
+                .ok();
             }
-            content.push(
-                padded_control(divider::horizontal::default())
-                    .padding([space_xxs, space_s])
-                    .into(),
-            );
-        }
+        })
+        .detach();
+    }
 
-        content.push(
-            menu_button(text::body(fl!("power-settings")).width(Length::Fill))
-                .on_press(Message::OpenSettings)
-                .into(),
+    pub fn set_charging_limit(&mut self, limit: bool, cx: &mut Context<Self>) {
+        self.charging_limit = Some(limit);
+        cosmic_gpui::applet::spawn_tokio(async move {
+            let result = if limit {
+                set_charging_limit().await
+            } else {
+                unset_charging_limit().await
+            };
+            if let Err(error) = result {
+                tracing::error!(%error, "could not set the charging limit");
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn set_profile(&self, profile: Power) {
+        self.profiles
+            .unbounded_send(PowerProfileRequest::Set(profile))
+            .ok();
+    }
+
+    pub fn set_screen_level(&mut self, level: i32, cx: &mut Context<Self>) {
+        let level = snap_screen_level(level, self.screen.max.unwrap_or_default());
+        if self.screen.level != Some(level) {
+            self.screen.move_to(level);
+            self.levels.screen.send(level).ok();
+            cx.notify();
+        }
+    }
+
+    pub fn set_keyboard_level(&mut self, level: i32, cx: &mut Context<Self>) {
+        if self.keyboard.level != Some(level) {
+            self.keyboard.move_to(level);
+            self.levels.keyboard.send(level).ok();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_gpu(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+        if let Some(gpu) = self.gpus.get_mut(path) {
+            gpu.unfolded = !gpu.unfolded;
+            cx.notify();
+        }
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut command = Command::new("cosmic-settings");
+        command.arg("power");
+        let launched = launch_activated(command, window, cx);
+        cx.spawn(async move |this, cx| {
+            launched.await;
+            this.update(cx, |this, cx| this.popup.close(cx)).ok();
+        })
+        .detach();
+    }
+
+    pub fn has_battery(&self) -> bool {
+        self.battery != Some(BatteryReading::Absent)
+    }
+
+    pub fn icon_name(&self) -> String {
+        match self.battery {
+            Some(BatteryReading::Present {
+                percent,
+                on_battery,
+                ..
+            }) => battery_icon_name(percent, on_battery, self.charging_limit.unwrap_or_default()),
+            _ => "battery-symbolic".into(),
+        }
+    }
+
+    pub fn screen_fraction(&self) -> Option<f64> {
+        Some(screen_fraction(self.screen.level?, self.screen.max?))
+    }
+
+    pub fn screen_icon_name(&self) -> String {
+        brightness_icon_name(self.screen_fraction())
+    }
+
+    /// Without a battery the icon stands for what the popup still offers.
+    fn panel_icon_name(&self) -> String {
+        if self.has_battery() {
+            self.icon_name()
+        } else if self.screen.level.is_some() {
+            self.screen_icon_name()
+        } else if self.keyboard.level.is_some() && self.keyboard.max.is_some_and(|max| max > 0) {
+            "keyboard-brightness-symbolic".into()
+        } else {
+            "plugged-into-power-symbolic".into()
+        }
+    }
+
+    fn toggle_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.popup.is_open(cx) {
+            // What may have changed without telling.
+            self.levels.read_keyboard.send(()).ok();
+            self.profiles.unbounded_send(PowerProfileRequest::Get).ok();
+            self.look_at_gpus.send(()).ok();
+            if self.charging_limit.is_none() {
+                self.read_charging_limit(cx);
+            }
+        }
+        let applet = cx.entity();
+        self.popup.toggle(&self.applet, window, cx, |_, cx| {
+            cx.new(|cx| Menu::new(applet, cx))
+        });
+    }
+}
+
+impl Render for Battery {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = CosmicTheme::get(cx);
+        let color = rgba(theme.background(theme.frosted_applets).on);
+        let accent = rgba(theme.accent_color());
+        let horizontal = self.applet.is_horizontal();
+
+        let mut button = self.applet.button("battery", cx);
+        if !horizontal {
+            button = button.flex_col().h_auto().w_full();
+        }
+        if let Some(path) = lookup_icon(&self.panel_icon_name()) {
+            button = button.child(icon(path, self.applet.icon_size(true), color));
+        }
+        if let Some(BatteryReading::Present { percent, .. }) = self.battery
+            && self.config.show_percentage
+        {
+            button = button
+                .gap(self.applet.padding().1)
+                .px(self.applet.padding().0)
+                .child(self.applet.text(format!("{percent:.0}%")));
+        }
+        let button = button.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| this.toggle_popup(window, cx)),
         );
 
-        self.core
-            .applet
-            .popup_container(Column::with_children(content).padding([8, 0]))
-            .into()
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        let mut subscriptions = vec![
-            device_subscription(0).map(Message::UpowerDevice),
-            kbd_backlight_subscription(0).map(Message::KeyboardBacklight),
-            power_profile_subscription(0).map(|event| match event {
-                PowerProfileUpdate::Update { profile } => Message::Profile(profile),
-                PowerProfileUpdate::Init(tx, p) => Message::InitProfile(p, tx),
-                PowerProfileUpdate::Error(e) => Message::Errored(e), // TODO: handle error
-            }),
-            dgpu_subscription(0).map(|event| match event {
-                GpuUpdate::Init(tx) => Message::GpuInit(tx),
-                GpuUpdate::On(path, name, list) => Message::GpuOn(path, name, list),
-                GpuUpdate::Off(path) => Message::GpuOff(path),
-            }),
-            activation_token_subscription(0).map(Message::Token),
-            self.core.watch_config(Self::APP_ID).map(|u| {
-                for err in u.errors {
-                    tracing::error!(?err, "Error watching config");
-                }
-                Message::ConfigChanged(u.config)
-            }),
-        ];
-        if let Some(conn) = self.zbus_connection.clone() {
-            subscriptions.push(settings_daemon::subscription(conn).map(Message::SettingsDaemon));
+        // A dot shows that a discrete GPU is awake, on the edge of the screen.
+        let mut content = div().flex().relative().child(button);
+        if !self.gpus.is_empty() {
+            let dot = div().size(px(4.0)).rounded_full().bg(accent);
+            let edge = div().absolute().flex().justify_center().items_center();
+            let edge = match self.applet.anchor {
+                PanelAnchor::Top => edge.top(px(2.0)).left_0().right_0(),
+                PanelAnchor::Bottom => edge.bottom(px(2.0)).left_0().right_0(),
+                PanelAnchor::Left => edge.left(px(2.0)).top_0().bottom_0(),
+                PanelAnchor::Right => edge.right(px(2.0)).top_0().bottom_0(),
+            };
+            content = content.child(edge.child(dot));
         }
-        Subscription::batch(subscriptions)
+        autosize(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_shows_the_charge() {
+        let name = |p, b, l| battery_icon_name(p, b, l);
+        assert_eq!(
+            name(99.0, true, false),
+            "cosmic-applet-battery-level-100-symbolic"
+        );
+        assert_eq!(
+            name(99.0, false, true),
+            "cosmic-applet-battery-level-80-limited-charging-symbolic"
+        );
+        assert_eq!(
+            name(3.0, true, false),
+            "cosmic-applet-battery-level-0-symbolic"
+        );
     }
 
-    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
-        Some(Message::CloseRequested(id))
-    }
-
-    fn style(&self) -> Option<cosmic::iced::theme::Style> {
-        Some(cosmic::applet::style())
+    #[test]
+    fn coarse_screens_move_in_their_own_steps() {
+        assert_eq!(screen_fraction(0, 10), 0.05);
+        assert_eq!(screen_fraction(500, 1000), 0.5);
+        assert_eq!(screen_fraction(0, 1000), 0.01);
+        assert_eq!(snap_screen_level(7, 10), 7);
+        assert_eq!(snap_screen_level(37, 1000), 37);
     }
 }

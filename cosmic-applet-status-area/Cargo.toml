@@ -5,8 +5,10 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
+cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
 futures.workspace = true
-libcosmic.workspace = true
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452" }
+image = { version = "0.25.9", default-features = false }
 serde.workspace = true
 rustc-hash.workspace = true
 tokio.workspace = true
