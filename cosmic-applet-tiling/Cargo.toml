@@ -8,7 +8,7 @@ license = "GPL-3.0-only"
 cosmic-config.workspace = true
 cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
 futures.workspace = true
-gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "afe5d528ef8883c23f7c44e1e02347c46fe06a61" }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452" }
 anyhow.workspace = true
 cctk.workspace = true
 cosmic-comp-config = { git = "https://github.com/pop-os/cosmic-comp.git", rev = "5eb5af4" }

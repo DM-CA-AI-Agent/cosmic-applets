@@ -13,7 +13,7 @@ cosmic-launch = { workspace = true, features = ["systemd", "tokio"] }
 cosmic-services = { path = "../../cosmic-services", features = ["applications"] }
 freedesktop-desktop-entry = "0.8.4"
 futures.workspace = true
-gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "afe5d528ef8883c23f7c44e1e02347c46fe06a61" }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452" }
 i18n-embed.workspace = true
 i18n-embed-fl.workspace = true
 rust-embed.workspace = true

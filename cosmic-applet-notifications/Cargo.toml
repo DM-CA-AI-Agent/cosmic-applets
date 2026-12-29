@@ -10,7 +10,7 @@ cosmic-gpui = { path = "../../cosmic-gpui", features = ["applet"] }
 cosmic-notifications-config = { path = "../../cosmic-notifications/cosmic-notifications-config" }
 cosmic-notifications-util = { path = "../../cosmic-notifications/cosmic-notifications-util" }
 futures.workspace = true
-gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "afe5d528ef8883c23f7c44e1e02347c46fe06a61" }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452" }
 image = { version = "0.25.9", default-features = false }
 i18n-embed = { workspace = true, features = [
     "fluent-system",
